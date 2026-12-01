@@ -2,7 +2,7 @@
 ; Produces a modern setup wizard with file-type association & LAN firewall rule
 
 #define MyAppName "Pagelit"
-#define MyAppVersion "1.3.8"
+#define MyAppVersion "1.3.9"
 #define MyAppPublisher "The 356 Company"
 #define MyAppURL "https://pagelit.the356company.com"
 #define MyAppExeName "pagelit.exe"
