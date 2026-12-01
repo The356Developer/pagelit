@@ -172,6 +172,10 @@ class WindowsHandTrackingService implements HandTrackingService {
     }
   }
 
+  @visibleForTesting
+  void debugProcessRawSample(Map<Object?, Object?> raw) =>
+      _onRawVisionSample(raw);
+
   void _onRawVisionSample(dynamic raw) {
     if (raw is! Map<Object?, Object?>) return;
     final frame = _recognizer.processRawSample(

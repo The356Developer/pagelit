@@ -1684,81 +1684,99 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
       builder: (context, constraints) {
         final canvasW = constraints.maxWidth;
         final canvasH = constraints.maxHeight;
-
-        const referenceWidth = 960.0;
-        final scale = (canvasW / referenceWidth) * widget.fontScale;
+        final safeAspect =
+            widget.aspectRatio > 0 ? widget.aspectRatio : (16.0 / 9.0);
+        final logicalW = safeAspect < 1.5 ? 720.0 : 960.0;
+        final logicalH = logicalW / safeAspect;
+        final scale = widget.fontScale;
         final bgCacheW = widget.isThumbnail
             ? 360
             : (canvasW * dpr).round().clamp(128, 1600);
+        final imgDecodeScale = logicalW > 0 ? (canvasW / logicalW) : 1.0;
 
-        return Container(
+        return SizedBox(
           width: canvasW,
           height: canvasH,
-          color: widget.slide.backgroundColor ?? Colors.white,
-          child: Stack(
-            clipBehavior: Clip.antiAlias,
-            children: [
-              if (widget.slide.backgroundImage != null)
-                Positioned.fill(
-                  child: Image.memory(
-                    widget.slide.backgroundImage!,
-                    fit: BoxFit.cover,
-                    cacheWidth: bgCacheW,
-                    gaplessPlayback: true,
-                    filterQuality: widget.isThumbnail
-                        ? FilterQuality.low
-                        : FilterQuality.medium,
-                  ),
-                ),
-
-              for (int i = 0; i < widget.slide.elements.length; i++)
-                _buildSlideElement(
-                  context,
-                  widget.slide.elements[i],
-                  canvasW,
-                  canvasH,
-                  scale,
-                  dpr,
-                  i,
-                ),
-
-              if (widget.slide.elements.isEmpty)
-                Positioned.fill(
-                  child: Padding(
-                    padding: EdgeInsets.all(24 * scale),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          widget.slide.title,
-                          style: TextStyle(
-                            fontSize: 24 * scale,
-                            fontWeight: FontWeight.bold,
-                            color: widget.themeColors['dk1'] ?? Colors.black87,
-                          ),
+          child: MediaQuery.withNoTextScaling(
+            child: FittedBox(
+              fit: BoxFit.contain,
+              child: Container(
+                width: logicalW,
+                height: logicalH,
+                color: widget.slide.backgroundColor ?? Colors.white,
+                child: Stack(
+                  clipBehavior: Clip.antiAlias,
+                  children: [
+                    if (widget.slide.backgroundImage != null)
+                      Positioned.fill(
+                        child: Image.memory(
+                          widget.slide.backgroundImage!,
+                          fit: BoxFit.cover,
+                          cacheWidth: bgCacheW,
+                          gaplessPlayback: true,
+                          filterQuality: widget.isThumbnail
+                              ? FilterQuality.low
+                              : FilterQuality.medium,
                         ),
-                        SizedBox(height: 16 * scale),
-                        for (final point in widget.slide.bulletPoints)
-                          Padding(
-                            padding: EdgeInsets.only(bottom: 8 * scale),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text('• ', style: TextStyle(fontSize: 16 * scale)),
-                                Expanded(
-                                  child: Text(
-                                    point,
-                                    style: TextStyle(fontSize: 16 * scale),
+                      ),
+
+                    for (int i = 0; i < widget.slide.elements.length; i++)
+                      _buildSlideElement(
+                        context,
+                        widget.slide.elements[i],
+                        logicalW,
+                        logicalH,
+                        scale,
+                        imgDecodeScale,
+                        dpr,
+                        i,
+                      ),
+
+                    if (widget.slide.elements.isEmpty)
+                      Positioned.fill(
+                        child: Padding(
+                          padding: EdgeInsets.all(24 * scale),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                widget.slide.title,
+                                style: TextStyle(
+                                  fontSize: 24 * scale,
+                                  fontWeight: FontWeight.bold,
+                                  color: widget.themeColors['dk1'] ??
+                                      Colors.black87,
+                                ),
+                              ),
+                              SizedBox(height: 16 * scale),
+                              for (final point in widget.slide.bulletPoints)
+                                Padding(
+                                  padding: EdgeInsets.only(bottom: 8 * scale),
+                                  child: Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text('• ',
+                                          style:
+                                              TextStyle(fontSize: 16 * scale)),
+                                      Expanded(
+                                        child: Text(
+                                          point,
+                                          style:
+                                              TextStyle(fontSize: 16 * scale),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                              ],
-                            ),
+                            ],
                           ),
-                      ],
-                    ),
-                  ),
+                        ),
+                      ),
+                  ],
                 ),
-            ],
+              ),
+            ),
           ),
         );
       },
@@ -1771,6 +1789,7 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
     double canvasW,
     double canvasH,
     double scale,
+    double imgDecodeScale,
     double dpr,
     int index,
   ) {
@@ -1786,7 +1805,7 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
     if (elem is SlidePictureElement) {
       final cacheW = widget.isThumbnail
           ? 360
-          : (width * dpr).round().clamp(128, 1600);
+          : (width * imgDecodeScale * dpr).round().clamp(128, 1600);
       innerContent = Transform.rotate(
         angle: elem.rotation * (pi / 180.0),
         alignment: Alignment.center,
@@ -1807,9 +1826,20 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
         ),
       );
     } else if (elem is SlideShapeElement) {
-      final padH = (width * 0.03).clamp(2.0, 10.0);
-      final padV = (height * 0.03).clamp(2.0, 8.0);
-      final innerW = max(1.0, width - padH * 2);
+      final rawPad = elem.padding;
+      final padLeft = min(rawPad.left, width * 0.25);
+      final padRight = min(rawPad.right, width * 0.25);
+      final padTop = min(rawPad.top, height * 0.25);
+      final padBottom = min(rawPad.bottom, height * 0.25);
+      final innerW = max(1.0, width - padLeft - padRight);
+
+      final firstAlign = elem.paragraphs.firstOrNull?.alignment ?? TextAlign.left;
+      final double ax = switch (firstAlign) {
+        TextAlign.center => 0.0,
+        TextAlign.right || TextAlign.end => 1.0,
+        _ => -1.0,
+      };
+      final boxAlign = Alignment(ax, elem.verticalAlignment.y);
 
       innerContent = Transform.rotate(
         angle: elem.rotation * (pi / 180.0),
@@ -1820,26 +1850,32 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
             border: elem.borderColor != null && elem.borderWidth > 0
                 ? Border.all(
                     color: elem.borderColor!,
-                    width: (elem.borderWidth * scale).clamp(0.5, 8.0),
+                    width: elem.borderWidth.clamp(0.5, 12.0),
                   )
                 : null,
             borderRadius: elem.isCircle
                 ? null
-                : BorderRadius.circular(elem.borderRadius * scale),
+                : BorderRadius.circular(elem.borderRadius),
             shape: elem.isCircle ? BoxShape.circle : BoxShape.rectangle,
           ),
-          alignment: elem.verticalAlignment,
-          padding: EdgeInsets.symmetric(horizontal: padH, vertical: padV),
+          alignment: boxAlign,
+          padding: EdgeInsets.fromLTRB(padLeft, padTop, padRight, padBottom),
           child: elem.paragraphs.isEmpty
               ? const SizedBox.shrink()
               : ClipRect(
                   child: FittedBox(
                     fit: BoxFit.scaleDown,
-                    alignment: elem.verticalAlignment,
-                    child: SizedBox(
-                      width: innerW,
-                      child: _buildShapeTextContent(elem, scale),
-                    ),
+                    alignment: boxAlign,
+                    child: elem.wrapText
+                        ? SizedBox(
+                            width: innerW * 1.03,
+                            child: _buildShapeTextContent(elem, scale),
+                          )
+                        : _buildShapeTextContent(
+                            elem,
+                            scale,
+                            intrinsicWidth: true,
+                          ),
                   ),
                 ),
         ),
@@ -2072,7 +2108,11 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
     }
   }
 
-  Widget _buildShapeTextContent(SlideShapeElement elem, double scale) {
+  Widget _buildShapeTextContent(
+    SlideShapeElement elem,
+    double scale, {
+    bool intrinsicWidth = false,
+  }) {
     if (elem.paragraphs.isEmpty) return const SizedBox.shrink();
 
     final isDarkFill =
@@ -2082,7 +2122,8 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
 
     return Column(
       mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+      crossAxisAlignment:
+          intrinsicWidth ? CrossAxisAlignment.start : CrossAxisAlignment.stretch,
       children: [
         for (final para in elem.paragraphs)
           Padding(
@@ -2105,9 +2146,11 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
                       ),
                     ),
                   ),
-                Expanded(
+                Flexible(
+                  fit: intrinsicWidth ? FlexFit.loose : FlexFit.tight,
                   child: RichText(
                     textAlign: para.alignment,
+                    softWrap: elem.wrapText,
                     text: TextSpan(
                       children: [
                         for (final span in para.spans)
@@ -2124,7 +2167,7 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
   }
 
   TextSpan _buildTextSpan(SlideTextSpan span, double scale, Color defaultColor) {
-    final effectiveFontSize = (span.fontSize * scale).clamp(6.0, 72.0);
+    final effectiveFontSize = (span.fontSize * scale).clamp(4.0, 120.0);
     final fontColor = span.fontColor ?? defaultColor;
 
     final baseStyle = TextStyle(

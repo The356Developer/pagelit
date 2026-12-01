@@ -100,6 +100,9 @@ class SlideShapeElement extends SlideElement {
     this.paragraphs = const [],
     this.verticalAlignment = Alignment.topLeft,
     this.isPlaceholder = false,
+    this.padding = const EdgeInsets.symmetric(horizontal: 7.2, vertical: 3.6),
+    this.wrapText = true,
+    this.textScale = 1.0,
   });
 
   final Color? fillColor;
@@ -110,6 +113,9 @@ class SlideShapeElement extends SlideElement {
   final List<SlideParagraph> paragraphs;
   final Alignment verticalAlignment;
   final bool isPlaceholder;
+  final EdgeInsets padding;
+  final bool wrapText;
+  final double textScale;
 
   String get plainText => paragraphs.map((p) => p.plainText).join('\n').trim();
 }
@@ -1221,9 +1227,12 @@ class PresentationParser {
             ),
           );
         }
-      } else if (name == 'sp') {
-        // ------------------ SHAPE / TEXT ------------------
-        final shapeId = _extractShapeId(child, 'p:nvSpPr');
+      } else if (name == 'sp' || name == 'cxnSp') {
+        // ------------------ SHAPE / CONNECTOR / TEXT ------------------
+        final shapeId = _extractShapeId(
+          child,
+          name == 'cxnSp' ? 'p:nvCxnSpPr' : 'p:nvSpPr',
+        );
         final spPr = child.findAllElements('p:spPr').firstOrNull ?? child.findAllElements('spPr').firstOrNull;
         final txBody = child.findAllElements('p:txBody').firstOrNull ?? child.findAllElements('txBody').firstOrNull;
 
@@ -1249,9 +1258,23 @@ class PresentationParser {
         double borderWidth = 0.0;
         double borderRadius = 0.0;
         bool isCircle = false;
+        Uint8List? shapeBlipBytes;
 
         if (spPr != null) {
           fillColor = _parseColorFromParent(spPr, themeColors);
+          final blipFill = spPr.findAllElements('a:blipFill').firstOrNull ??
+              spPr.findAllElements('blipFill').firstOrNull;
+          final blip = blipFill?.findAllElements('a:blip').firstOrNull ??
+              blipFill?.findAllElements('blip').firstOrNull;
+          if (blip != null) {
+            final rEmbed = blip.getAttribute('r:embed');
+            if (rEmbed != null && mediaMap.containsKey(rEmbed)) {
+              shapeBlipBytes = _loadMediaBytes(archive, mediaMap[rEmbed]!, mediaCache);
+              if (shapeBlipBytes != null) {
+                imagesOut.add(shapeBlipBytes);
+              }
+            }
+          }
           final ln = spPr.findAllElements('a:ln').firstOrNull ?? spPr.findAllElements('ln').firstOrNull;
           if (ln != null) {
             borderColor = _parseColorFromParent(ln, themeColors);
@@ -1285,6 +1308,10 @@ class PresentationParser {
         // Parse paragraphs
         final paragraphs = <SlideParagraph>[];
         Alignment verticalAlignment = Alignment.topLeft;
+        EdgeInsets bodyPadding =
+            const EdgeInsets.symmetric(horizontal: 7.2, vertical: 3.6);
+        bool wrapText = true;
+        double textScale = 1.0;
 
         if (txBody != null) {
           final bodyPr = txBody.findAllElements('a:bodyPr').firstOrNull ??
@@ -1296,6 +1323,35 @@ class PresentationParser {
             } else if (anchor == 'b') {
               verticalAlignment = Alignment.bottomLeft;
             }
+
+            final wrapAttr = bodyPr.getAttribute('wrap');
+            if (wrapAttr == 'none') {
+              wrapText = false;
+            }
+
+            double parseInset(String? raw, double fallback) {
+              if (raw == null) return fallback;
+              final emu = int.tryParse(raw);
+              if (emu == null) return fallback;
+              return (emu / 12700.0).clamp(0.0, 72.0);
+            }
+
+            bodyPadding = EdgeInsets.fromLTRB(
+              parseInset(bodyPr.getAttribute('lIns'), 7.2),
+              parseInset(bodyPr.getAttribute('tIns'), 3.6),
+              parseInset(bodyPr.getAttribute('rIns'), 7.2),
+              parseInset(bodyPr.getAttribute('bIns'), 3.6),
+            );
+
+            final normAutofit = bodyPr.findAllElements('a:normAutofit').firstOrNull ??
+                bodyPr.findAllElements('normAutofit').firstOrNull;
+            if (normAutofit != null) {
+              final fsAttr = normAutofit.getAttribute('fontScale');
+              final fsInt = fsAttr != null ? int.tryParse(fsAttr) : null;
+              if (fsInt != null && fsInt > 0) {
+                textScale = (fsInt / 100000.0).clamp(0.35, 1.0);
+              }
+            }
           }
 
           for (final p in txBody.findAllElements('a:p')) {
@@ -1303,8 +1359,11 @@ class PresentationParser {
             TextAlign alignment = TextAlign.left;
             bool isBullet = false;
             String? bulletChar;
+            XmlElement? defRPr;
 
             if (pPr != null) {
+              defRPr = pPr.findAllElements('a:defRPr').firstOrNull ??
+                  pPr.findAllElements('defRPr').firstOrNull;
               final algn = pPr.getAttribute('algn');
               if (algn == 'ctr') {
                 alignment = TextAlign.center;
@@ -1330,7 +1389,7 @@ class PresentationParser {
               if (childNode is! XmlElement) continue;
               final nodeName = childNode.name.local;
 
-              if (nodeName == 'r') {
+              if (nodeName == 'r' || nodeName == 'fld') {
                 final rPr = childNode.findAllElements('a:rPr').firstOrNull ??
                     childNode.findAllElements('rPr').firstOrNull;
                 final t = childNode.findAllElements('a:t').firstOrNull ??
@@ -1345,37 +1404,36 @@ class PresentationParser {
                 Color? fontColor = phTemplate?.defaultFontColor;
                 String? fontFamily;
 
-                if (rPr != null) {
-                  final sz = rPr.getAttribute('sz');
+                void applyRPr(XmlElement? props) {
+                  if (props == null) return;
+                  final sz = props.getAttribute('sz');
                   if (sz != null) {
                     final szInt = int.tryParse(sz);
                     if (szInt != null && szInt > 0) {
                       fontSize = szInt / 100.0;
                     }
                   }
-
-                  final b = rPr.getAttribute('b');
+                  final b = props.getAttribute('b');
                   if (b != null) bold = b == '1' || b == 'true';
-
-                  final i = rPr.getAttribute('i');
+                  final i = props.getAttribute('i');
                   if (i != null) italic = i == '1' || i == 'true';
-
-                  final u = rPr.getAttribute('u');
+                  final u = props.getAttribute('u');
                   if (u != null && u != 'none') underline = true;
-
-                  fontColor = _parseColorFromParent(rPr, themeColors) ?? fontColor;
-
-                  final latin = rPr.findAllElements('a:latin').firstOrNull ??
-                      rPr.findAllElements('latin').firstOrNull;
+                  fontColor = _parseColorFromParent(props, themeColors) ?? fontColor;
+                  final latin = props.findAllElements('a:latin').firstOrNull ??
+                      props.findAllElements('latin').firstOrNull;
                   if (latin != null) {
-                    fontFamily = latin.getAttribute('typeface');
+                    fontFamily = latin.getAttribute('typeface') ?? fontFamily;
                   }
                 }
+
+                applyRPr(defRPr);
+                applyRPr(rPr);
 
                 spans.add(
                   SlideTextSpan(
                     text: text,
-                    fontSize: fontSize,
+                    fontSize: fontSize * textScale,
                     fontColor: fontColor,
                     bold: bold,
                     italic: italic,
@@ -1401,9 +1459,10 @@ class PresentationParser {
           }
         }
 
-        // Only add if there is visual presence (text or background fill or border)
+        // Only add if there is visual presence (text or background fill or border or image fill)
         final hasText = paragraphs.any((p) => p.plainText.trim().isNotEmpty);
-        final hasVisualBox = fillColor != null || borderColor != null;
+        final hasVisualBox =
+            fillColor != null || borderColor != null || shapeBlipBytes != null;
 
         if (hasText || hasVisualBox) {
           final rect = xfrm?.$1 ??
@@ -1412,6 +1471,24 @@ class PresentationParser {
                   ? const Rect.fromLTWH(0.08, 0.08, 0.84, 0.16)
                   : _fallbackRectForIndex(autoFlowIndex++));
           final rot = xfrm?.$2 ?? phTemplate?.rotation ?? 0.0;
+
+          if (shapeBlipBytes != null && !hasText) {
+            elementsOut.add(
+              SlidePictureElement(
+                x: rect.left,
+                y: rect.top,
+                width: rect.width,
+                height: rect.height,
+                rotation: rot,
+                borderRadius: borderRadius,
+                shapeId: forceBackgroundDecor ? null : shapeId,
+                groupShapeId: forceBackgroundDecor ? null : groupShapeId,
+                isBackgroundDecor: forceBackgroundDecor,
+                imageBytes: shapeBlipBytes,
+              ),
+            );
+            continue;
+          }
 
           final isBgDecor = forceBackgroundDecor ||
               (!hasText &&
@@ -1437,6 +1514,9 @@ class PresentationParser {
               paragraphs: paragraphs,
               verticalAlignment: verticalAlignment,
               isPlaceholder: isPlaceholder,
+              padding: bodyPadding,
+              wrapText: wrapText,
+              textScale: textScale,
             ),
           );
         }
@@ -1520,15 +1600,23 @@ class PresentationParser {
             final chOff = xfrm.findAllElements('a:chOff').firstOrNull ?? xfrm.findAllElements('chOff').firstOrNull;
             final chExt = xfrm.findAllElements('a:chExt').firstOrNull ?? xfrm.findAllElements('chExt').firstOrNull;
 
-            if (off != null && ext != null && chOff != null && chExt != null) {
+            if (off != null && ext != null) {
               int offX = int.tryParse(off.getAttribute('x') ?? '0') ?? 0;
               int offY = int.tryParse(off.getAttribute('y') ?? '0') ?? 0;
               int extW = int.tryParse(ext.getAttribute('cx') ?? '0') ?? 0;
               int extH = int.tryParse(ext.getAttribute('cy') ?? '0') ?? 0;
-              final chOffX = int.tryParse(chOff.getAttribute('x') ?? '0') ?? 0;
-              final chOffY = int.tryParse(chOff.getAttribute('y') ?? '0') ?? 0;
-              final chExtW = int.tryParse(chExt.getAttribute('cx') ?? '0') ?? 0;
-              final chExtH = int.tryParse(chExt.getAttribute('cy') ?? '0') ?? 0;
+              final chOffX = chOff != null
+                  ? (int.tryParse(chOff.getAttribute('x') ?? '0') ?? 0)
+                  : offX;
+              final chOffY = chOff != null
+                  ? (int.tryParse(chOff.getAttribute('y') ?? '0') ?? 0)
+                  : offY;
+              final chExtW = chExt != null
+                  ? (int.tryParse(chExt.getAttribute('cx') ?? '0') ?? 0)
+                  : extW;
+              final chExtH = chExt != null
+                  ? (int.tryParse(chExt.getAttribute('cy') ?? '0') ?? 0)
+                  : extH;
 
               if (transformContext != null) {
                 offX = transformContext.transformX(offX);
@@ -1593,7 +1681,9 @@ class PresentationParser {
     int w = int.tryParse(ext.getAttribute('cx') ?? '') ?? 0;
     int h = int.tryParse(ext.getAttribute('cy') ?? '') ?? 0;
 
-    if (w <= 0 || h <= 0) return null;
+    if (w <= 0 && h <= 0) return null;
+    if (w <= 0) w = 12700; // 1pt vertical line
+    if (h <= 0) h = 12700; // 1pt horizontal line
 
     if (transformContext != null) {
       x = transformContext.transformX(x);
@@ -1613,8 +1703,8 @@ class PresentationParser {
 
     final normX = (x / slideWidthEmu).clamp(-0.5, 2.0);
     final normY = (y / slideHeightEmu).clamp(-0.5, 2.0);
-    final normW = (w / slideWidthEmu).clamp(0.01, 2.0);
-    final normH = (h / slideHeightEmu).clamp(0.01, 2.0);
+    final normW = (w / slideWidthEmu).clamp(0.001, 2.0);
+    final normH = (h / slideHeightEmu).clamp(0.001, 2.0);
 
     return (Rect.fromLTWH(normX, normY, normW, normH), rot);
   }
