@@ -4,8 +4,10 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,15 +44,19 @@ class MfCameraCapture {
   static std::vector<CameraDeviceDescriptor> ListDevices();
 
   bool Start(int camera_index, FrameCallback on_frame, std::string* error_out);
+  void RequestStop();
   void Stop();
   bool IsRunning() const { return running_.load(); }
 
  private:
   void WorkerLoop(int camera_index);
 
+  std::mutex lifecycle_mutex_;
+  std::mutex startup_mutex_;
+  std::condition_variable startup_cv_;
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
-  std::atomic<int> startup_state_{0};  // 0 = pending, 1 = ok, -1 = failed
+  int startup_state_{0};  // 0 = pending, 1 = ok, -1 = failed
   std::string startup_error_;
   FrameCallback on_frame_;
   std::thread worker_;

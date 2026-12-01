@@ -129,7 +129,7 @@ void main() {
     expect(find.byType(SlideCanvasView), findsOneWidget);
 
     // 4. Start Fullscreen Slideshow
-    final playButton = find.byIcon(Icons.play_circle_fill_rounded);
+    final playButton = find.text('Present');
     expect(playButton, findsOneWidget);
     await tester.tap(playButton);
     await tester.pump();

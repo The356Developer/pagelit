@@ -10,9 +10,11 @@
     <uses-permission
         android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage"/>
-    <!-- Network access for LAN Phone Remote Controller (WebSocket to PC on local Wi-Fi). -->
+    <!-- Network access for LAN Phone Remote Controller (auto-discovery + WebSocket on local Wi-Fi). -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
     <application
         android:label="Pagelit"
         android:name="${applicationName}"

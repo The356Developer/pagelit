@@ -5,13 +5,14 @@ import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../services/encoding_utils.dart';
+import '../services/remote/lan_discovery_helper.dart';
 import '../services/remote/phone_remote_client.dart';
 import '../services/session/session_models.dart';
 import '../theme/app_theme.dart';
 
-/// Mobile companion screen that pairs with a PC Presenter View over local Wi-Fi
-/// (via QR code or manual IP/Port/PIN) and acts as a live slide clicker,
-/// timer, blackout toggle, and speaker-notes reader.
+/// Mobile companion screen that auto-discovers and auto-connects to a PC
+/// Presenter View over local Wi-Fi (with QR code & manual PIN fallback) and
+/// acts as a live slide clicker, timer, blackout toggle, and speaker-notes reader.
 class PhoneRemoteScreen extends StatefulWidget {
   const PhoneRemoteScreen({super.key});
 
@@ -21,23 +22,78 @@ class PhoneRemoteScreen extends StatefulWidget {
 
 class _PhoneRemoteScreenState extends State<PhoneRemoteScreen> {
   final PhoneRemoteClient _client = PhoneRemoteClient();
+  final RemoteDiscoveryService _discovery = RemoteDiscoveryService.instance;
   final TextEditingController _hostController = TextEditingController();
   final TextEditingController _portController =
       TextEditingController(text: '45678');
   final TextEditingController _pinController = TextEditingController();
 
   MobileScannerController? _scannerController;
+  bool _showManualFallback = false;
   bool _scannerActive = true;
   bool _handlingScan = false;
+  bool _autoConnectPaused = false;
+  bool _autoConnecting = false;
+  String? _autoConnectingName;
+  final Set<String> _autoTriedHostIds = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _discovery.discoveredHosts.addListener(_onHostsChanged);
+    unawaited(_discovery.startScanning());
+  }
 
   @override
   void dispose() {
+    _discovery.discoveredHosts.removeListener(_onHostsChanged);
+    unawaited(_discovery.stop());
     _scannerController?.dispose();
     _hostController.dispose();
     _portController.dispose();
     _pinController.dispose();
     _client.dispose();
     super.dispose();
+  }
+
+  void _onHostsChanged() {
+    if (!mounted || _autoConnectPaused || _autoConnecting) return;
+    final status = _client.status.value;
+    if (status == RemoteConnectionStatus.connected ||
+        status == RemoteConnectionStatus.connecting) {
+      return;
+    }
+    final hosts = _discovery.discoveredHosts.value;
+    if (hosts.length == 1) {
+      final onlyHost = hosts.first;
+      if (_autoTriedHostIds.contains(onlyHost.id)) return;
+      _autoTriedHostIds.add(onlyHost.id);
+      unawaited(_connectToDiscoveredHost(onlyHost, isAuto: true));
+    }
+  }
+
+  Future<void> _connectToDiscoveredHost(
+    DiscoveredRemoteHost host, {
+    bool isAuto = false,
+  }) async {
+    if (!mounted) return;
+    setState(() {
+      _autoConnecting = isAuto;
+      _autoConnectingName = host.pcName;
+    });
+    _hostController.text = host.host;
+    _portController.text = host.port.toString();
+    _pinController.text = host.token;
+
+    final ok = await _client.connect(host.toPairingTarget());
+    if (!mounted) return;
+    setState(() {
+      _autoConnecting = false;
+      _autoConnectingName = null;
+    });
+    if (ok) {
+      await _scannerController?.stop();
+    }
   }
 
   MobileScannerController _ensureScanner() {
@@ -113,8 +169,10 @@ class _PhoneRemoteScreenState extends State<PhoneRemoteScreen> {
               if (connected)
                 TextButton.icon(
                   onPressed: () async {
+                    _autoConnectPaused = true;
                     await _client.disconnect();
-                    if (mounted && _scannerActive) {
+                    unawaited(_discovery.triggerBurst());
+                    if (mounted && _showManualFallback && _scannerActive) {
                       unawaited(_scannerController?.start());
                     }
                   },
@@ -145,158 +203,358 @@ class _PhoneRemoteScreenState extends State<PhoneRemoteScreen> {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        // Auto-Discovery Radar Card (SendSnap-style zero-config Wi-Fi pairing)
         Container(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
             color: AppPalette.signal.withValues(alpha: 0.08),
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(18),
             border: Border.all(
               color: AppPalette.signal.withValues(alpha: 0.25),
             ),
           ),
-          child: Row(
+          child: Column(
             children: [
-              const Icon(Icons.wifi_rounded, color: AppPalette.signal),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  'Make sure your phone and PC are on the same Wi-Fi, then open Presenter View on PC and tap Phone Remote.',
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: scheme.onSurface,
-                    height: 1.35,
+              Row(
+                children: [
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: AppPalette.signal.withValues(alpha: 0.14),
+                      shape: BoxShape.circle,
+                    ),
+                    child: connecting
+                        ? const Padding(
+                            padding: EdgeInsets.all(10),
+                            child: CircularProgressIndicator(strokeWidth: 2.5),
+                          )
+                        : const Icon(
+                            Icons.wifi_tethering_rounded,
+                            color: AppPalette.signal,
+                            size: 24,
+                          ),
                   ),
-                ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _autoConnecting && _autoConnectingName != null
+                              ? 'Connecting to $_autoConnectingName...'
+                              : 'Looking for your PC on Wi-Fi...',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          'Open your slides and click Present on your PC. It will appear here automatically.',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: scheme.onSurfaceVariant,
+                            height: 1.35,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Search again',
+                    icon: const Icon(Icons.refresh_rounded),
+                    onPressed: () {
+                      _autoConnectPaused = false;
+                      _autoTriedHostIds.clear();
+                      unawaited(_discovery.triggerBurst());
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              ValueListenableBuilder<List<DiscoveredRemoteHost>>(
+                valueListenable: _discovery.discoveredHosts,
+                builder: (context, hosts, _) {
+                  if (hosts.isEmpty) {
+                    return Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.surface.withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'Make sure both devices are on the same Wi-Fi network.',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+
+                  return Column(
+                    children: [
+                      for (final host in hosts)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Material(
+                            color: scheme.surface,
+                            borderRadius: BorderRadius.circular(14),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(14),
+                              onTap: connecting
+                                  ? null
+                                  : () {
+                                      _autoConnectPaused = false;
+                                      unawaited(_connectToDiscoveredHost(host));
+                                    },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 12,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Container(
+                                      width: 40,
+                                      height: 40,
+                                      decoration: BoxDecoration(
+                                        color: AppPalette.signal
+                                            .withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: const Icon(
+                                        Icons.computer_rounded,
+                                        color: AppPalette.signal,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            host.pcName,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 14.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          Text(
+                                            host.presentationTitle.isNotEmpty
+                                                ? host.presentationTitle
+                                                : host.host,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    FilledButton(
+                                      onPressed: connecting
+                                          ? null
+                                          : () {
+                                              _autoConnectPaused = false;
+                                              unawaited(
+                                                _connectToDiscoveredHost(host),
+                                              );
+                                            },
+                                      child: const Text('Connect'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
               ),
             ],
           ),
         ),
         const SizedBox(height: 16),
 
-        // Mode switch: QR Scan vs Manual Entry
-        SegmentedButton<bool>(
-          segments: const [
-            ButtonSegment<bool>(
-              value: true,
-              icon: Icon(Icons.qr_code_scanner_rounded),
-              label: Text('Scan QR'),
-            ),
-            ButtonSegment<bool>(
-              value: false,
-              icon: Icon(Icons.dialpad_rounded),
-              label: Text('Manual IP'),
-            ),
-          ],
-          selected: {_scannerActive},
-          onSelectionChanged: (sel) {
-            final useScanner = sel.first;
-            setState(() => _scannerActive = useScanner);
-            if (useScanner) {
-              _scannerController?.start();
-            } else {
-              _scannerController?.stop();
-            }
+        // Optional QR / Type Code fallback
+        OutlinedButton.icon(
+          onPressed: () {
+            setState(() {
+              _showManualFallback = !_showManualFallback;
+              if (_showManualFallback && _scannerActive) {
+                _scannerController?.start();
+              } else {
+                _scannerController?.stop();
+              }
+            });
           },
+          icon: Icon(
+            _showManualFallback
+                ? Icons.expand_less_rounded
+                : Icons.qr_code_scanner_rounded,
+          ),
+          label: Text(
+            _showManualFallback
+                ? 'Hide QR & Manual Code'
+                : 'Or Scan QR / Type Code',
+          ),
         ),
-        const SizedBox(height: 16),
 
-        if (_scannerActive) ...[
-          ClipRRect(
-            borderRadius: BorderRadius.circular(18),
-            child: SizedBox(
-              height: 290,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  MobileScanner(
-                    controller: _ensureScanner(),
-                    onDetect: _onBarcodeDetect,
-                  ),
-                  Center(
-                    child: Container(
-                      width: 190,
-                      height: 190,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: AppPalette.signal,
-                          width: 3,
+        if (_showManualFallback) ...[
+          const SizedBox(height: 14),
+          // Mode switch: QR Scan vs Type Code
+          SegmentedButton<bool>(
+            segments: const [
+              ButtonSegment<bool>(
+                value: true,
+                icon: Icon(Icons.qr_code_scanner_rounded),
+                label: Text('Scan QR'),
+              ),
+              ButtonSegment<bool>(
+                value: false,
+                icon: Icon(Icons.dialpad_rounded),
+                label: Text('Type Code'),
+              ),
+            ],
+            selected: {_scannerActive},
+            onSelectionChanged: (sel) {
+              final useScanner = sel.first;
+              setState(() => _scannerActive = useScanner);
+              if (useScanner) {
+                _scannerController?.start();
+              } else {
+                _scannerController?.stop();
+              }
+            },
+          ),
+          const SizedBox(height: 16),
+
+          if (_scannerActive) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(18),
+              child: SizedBox(
+                height: 270,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    MobileScanner(
+                      controller: _ensureScanner(),
+                      onDetect: _onBarcodeDetect,
+                    ),
+                    Center(
+                      child: Container(
+                        width: 185,
+                        height: 185,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: AppPalette.signal,
+                            width: 3,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                  if (connecting)
-                    Container(
-                      color: Colors.black54,
-                      child: const Center(
-                        child: CircularProgressIndicator(),
+                    if (connecting)
+                      Container(
+                        color: Colors.black54,
+                        child: const Center(
+                          child: CircularProgressIndicator(),
+                        ),
                       ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              'Point the camera at the QR code shown in Pagelit on your PC.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          ] else ...[
+            TextField(
+              controller: _hostController,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                labelText: 'PC IP Address',
+                hintText: '192.168.1.42',
+                prefixIcon: Icon(Icons.computer_rounded),
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _portController,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Port',
+                      hintText: '45678',
+                      border: OutlineInputBorder(),
                     ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            'Point the camera at the QR code shown in Pagelit on your PC.',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 12.5,
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-        ] else ...[
-          TextField(
-            controller: _hostController,
-            keyboardType: TextInputType.url,
-            decoration: const InputDecoration(
-              labelText: 'PC IP Address',
-              hintText: '192.168.1.42',
-              prefixIcon: Icon(Icons.computer_rounded),
-              border: OutlineInputBorder(),
-            ),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _portController,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Port',
-                    hintText: '45678',
-                    border: OutlineInputBorder(),
                   ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: TextField(
-                  controller: _pinController,
-                  keyboardType: TextInputType.number,
-                  maxLength: 4,
-                  decoration: const InputDecoration(
-                    labelText: '4-Digit PIN',
-                    counterText: '',
-                    border: OutlineInputBorder(),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: TextField(
+                    controller: _pinController,
+                    keyboardType: TextInputType.number,
+                    maxLength: 4,
+                    decoration: const InputDecoration(
+                      labelText: '4-Digit PIN',
+                      counterText: '',
+                      border: OutlineInputBorder(),
+                    ),
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          FilledButton.icon(
-            onPressed: connecting ? null : _connectManually,
-            icon: connecting
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.link_rounded),
-            label: Text(connecting ? 'Connecting...' : 'Connect to PC'),
-          ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: connecting ? null : _connectManually,
+              icon: connecting
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.link_rounded),
+              label: Text(connecting ? 'Connecting...' : 'Connect to PC'),
+            ),
+          ],
         ],
 
         ValueListenableBuilder<String?>(

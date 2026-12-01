@@ -139,6 +139,8 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
   Future<void> _startSlideshow({
     bool forcePresenterView = false,
     bool fromBeginning = false,
+    bool startHandTracking = false,
+    bool openPhoneRemote = false,
   }) async {
     if (_deck == null || _deck!.slides.isEmpty) return;
     final startIdx = fromBeginning ? 0 : _currentSlideIndex;
@@ -146,7 +148,10 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
     if (_isDesktop) {
       final displays = await DisplayService.instance.getDisplays();
       if (!mounted) return;
-      if (forcePresenterView || displays.length >= 2) {
+      if (forcePresenterView ||
+          startHandTracking ||
+          openPhoneRemote ||
+          displays.length >= 2) {
         final lastIdx = await PresenterViewScreen.push(
           context,
           deck: _deck!,
@@ -155,6 +160,8 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
           initialSlideIndex: startIdx,
           enableAnimations: _enableAnimations,
           autoLaunchProjector: displays.length >= 2,
+          initialStartHandTracking: startHandTracking,
+          initialOpenPhoneRemote: openPhoneRemote,
         );
         if (mounted &&
             lastIdx != null &&
@@ -562,20 +569,50 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
           },
         ),
         actions: [
-          // Play Fullscreen Presentation Slideshow (auto-uses Dual-Screen Presenter Mode when 2+ displays connected)
+          // 1-click Present + Desktop Gestures & Phone Remote shortcuts
           if (_deck != null && _deck!.slides.isNotEmpty)
-            IconButton(
-              tooltip: '${l10n.playSlideshow} (F5 / Shift+F5)',
-              icon: const Icon(Icons.play_circle_fill_rounded, size: 26),
-              color: scheme.primary,
-              onPressed: _startSlideshow,
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: 6),
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                ),
+                icon: const Icon(Icons.play_arrow_rounded, size: 19),
+                label: const Text('Present'),
+                onPressed: _isDesktop
+                    ? () => _startSlideshow(forcePresenterView: true)
+                    : _startSlideshow,
+              ),
             ),
-          if (_isDesktop && _deck != null && _deck!.slides.isNotEmpty)
-            IconButton(
-              tooltip: 'Presenter View & 2–3m Hand Control (Alt+F5)',
-              icon: const Icon(Icons.co_present_rounded, size: 22),
-              onPressed: () => _startSlideshow(forcePresenterView: true),
+          if (_isDesktop && _deck != null && _deck!.slides.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: 4),
+              child: ActionChip(
+                avatar: const Icon(Icons.front_hand_rounded, size: 16),
+                label: const Text('Gestures'),
+                tooltip: 'Start presenting with hand gestures',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _startSlideshow(
+                  forcePresenterView: true,
+                  startHandTracking: true,
+                ),
+              ),
             ),
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: 4),
+              child: ActionChip(
+                avatar: const Icon(Icons.phonelink_rounded, size: 16),
+                label: const Text('Phone Remote'),
+                tooltip: 'Control slides from your phone',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _startSlideshow(
+                  forcePresenterView: true,
+                  openPhoneRemote: true,
+                ),
+              ),
+            ),
+          ],
           if (_deck != null && _deck!.slides.isNotEmpty)
             Padding(
               padding: const EdgeInsetsDirectional.only(end: 4),

@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pagelit/services/remote/lan_discovery_helper.dart';
 import 'package:pagelit/services/remote/phone_remote_client.dart';
 import 'package:pagelit/services/remote/phone_remote_server.dart';
 import 'package:pagelit/services/session/document_session_controller.dart';
@@ -86,5 +87,53 @@ void main() {
     controller.unregisterInputSource(server);
     await server.stop();
     controller.dispose();
+  });
+
+  test('LanNetworkHelper filters virtual, VPN, cellular, and loopback adapters', () {
+    expect(LanNetworkHelper.isValidLanInterface('Wi-Fi', '192.168.1.42'), isTrue);
+    expect(LanNetworkHelper.isValidLanInterface('wlan0', '192.168.0.15'), isTrue);
+    expect(LanNetworkHelper.isValidLanInterface('Ethernet', '10.0.0.8'), isTrue);
+    expect(LanNetworkHelper.isValidLanInterface('vEthernet (WSL)', '172.25.0.1'), isFalse);
+    expect(LanNetworkHelper.isValidLanInterface('tun0', '10.8.0.2'), isFalse);
+    expect(LanNetworkHelper.isValidLanInterface('rmnet_data0', '10.120.0.5'), isFalse);
+    expect(LanNetworkHelper.isValidLanInterface('Wi-Fi', '127.0.0.1'), isFalse);
+    expect(LanNetworkHelper.isValidLanInterface('Wi-Fi', '169.254.1.2'), isFalse);
+  });
+
+  test('RemoteDiscoveryService HTTP /discover auto-discovers PC and pairs client', () async {
+    final server = PhoneRemoteServer.instance;
+    await server.stop();
+
+    final info = await server.start(
+      sessionTitle: 'Science Fair Slides',
+      enableDiscovery: false,
+    );
+    expect(info, isNotNull);
+
+    final discovered = await RemoteDiscoveryService.probeHttpHost(
+      '127.0.0.1',
+      info!.port,
+    );
+    expect(discovered, isNotNull);
+    expect(discovered!.presentationTitle, 'Science Fair Slides');
+    expect(discovered.port, info.port);
+    expect(discovered.token, info.token);
+
+    final client = PhoneRemoteClient();
+    final connected = await client.connect(
+      DiscoveredRemoteHost(
+        id: discovered.id,
+        pcName: discovered.pcName,
+        presentationTitle: discovered.presentationTitle,
+        host: '127.0.0.1',
+        port: discovered.port,
+        token: discovered.token,
+        lastSeen: discovered.lastSeen,
+      ).toPairingTarget(),
+    );
+    expect(connected, isTrue);
+
+    await client.dispose();
+    await server.stop();
   });
 }

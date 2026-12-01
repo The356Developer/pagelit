@@ -486,12 +486,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
             ],
           ),
-          IconButton(
-            tooltip: 'PC Remote Control',
-            icon: const Icon(Icons.phonelink_rounded),
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) => const PhoneRemoteScreen(),
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 4),
+            child: ActionChip(
+              avatar: const Icon(Icons.phonelink_rounded, size: 17),
+              label: const Text('Remote'),
+              tooltip: 'Control PC with this phone',
+              visualDensity: VisualDensity.compact,
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const PhoneRemoteScreen(),
+                ),
               ),
             ),
           ),

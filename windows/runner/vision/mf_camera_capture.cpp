@@ -131,7 +131,11 @@ bool ConfigureOutputFormat(IMFSourceReader* reader, ActiveSubtype* subtype_out,
         UINT32 h = 0;
         MFGetAttributeSize(actual, MF_MT_FRAME_SIZE, &w, &h);
         UINT32 raw_stride = 0;
-        int stride = static_cast<int>(w * 4);
+        const int default_bpp =
+            (tags[i] == ActiveSubtype::kRgb32)
+                ? 4
+                : (tags[i] == ActiveSubtype::kYuy2 ? 2 : 1);
+        int stride = static_cast<int>(w) * default_bpp;
         if (SUCCEEDED(
                 actual->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride))) {
           stride = static_cast<int>(static_cast<INT32>(raw_stride));
@@ -158,9 +162,14 @@ bool ConfigureOutputFormat(IMFSourceReader* reader, ActiveSubtype* subtype_out,
 
 // Converts raw camera buffer into horizontally-mirrored RGB24 + 320x180 RGBA32,
 // applying gentle low-light auto-gain when presenting in darkened rooms.
-void ConvertAndMirrorFrame(const uint8_t* data, size_t byte_len, int width,
+bool ConvertAndMirrorFrame(const uint8_t* data, size_t byte_len, int width,
                            int height, int stride, ActiveSubtype subtype,
                            MirroredRgbFrame* out_frame) {
+  if (width <= 0 || height <= 0 || stride == 0 || data == nullptr) {
+    out_frame->rgb.clear();
+    out_frame->preview_rgba.clear();
+    return false;
+  }
   out_frame->width = width;
   out_frame->height = height;
   out_frame->rgb.resize(static_cast<size_t>(width) * height * 3);
@@ -174,7 +183,11 @@ void ConvertAndMirrorFrame(const uint8_t* data, size_t byte_len, int width,
   if (subtype == ActiveSubtype::kRgb32) {
     const size_t min_bytes = static_cast<size_t>(abs_stride) * (height - 1) +
                              static_cast<size_t>(width) * 4;
-    if (byte_len < min_bytes) return;
+    if (byte_len < min_bytes) {
+      out_frame->rgb.clear();
+      out_frame->preview_rgba.clear();
+      return false;
+    }
 
     for (int y = 0; y < height; ++y) {
       const int src_y = bottom_up ? (height - 1 - y) : y;
@@ -198,7 +211,11 @@ void ConvertAndMirrorFrame(const uint8_t* data, size_t byte_len, int width,
     const size_t y_plane_bytes = static_cast<size_t>(abs_stride) * height;
     const size_t uv_plane_bytes =
         static_cast<size_t>(abs_stride) * (height / 2);
-    if (byte_len < y_plane_bytes + uv_plane_bytes) return;
+    if (byte_len < y_plane_bytes + uv_plane_bytes) {
+      out_frame->rgb.clear();
+      out_frame->preview_rgba.clear();
+      return false;
+    }
     const uint8_t* uv_base = data + y_plane_bytes;
 
     for (int y = 0; y < height; ++y) {
@@ -225,13 +242,18 @@ void ConvertAndMirrorFrame(const uint8_t* data, size_t byte_len, int width,
     }
   } else if (subtype == ActiveSubtype::kYuy2) {
     const size_t req_bytes = static_cast<size_t>(abs_stride) * height;
-    if (byte_len < req_bytes) return;
+    if (byte_len < req_bytes) {
+      out_frame->rgb.clear();
+      out_frame->preview_rgba.clear();
+      return false;
+    }
+    const int even_width = width & ~1;
     for (int y = 0; y < height; ++y) {
       const uint8_t* src_row = data + static_cast<size_t>(y) * abs_stride;
       uint8_t* dst_row =
           out_frame->rgb.data() + static_cast<size_t>(y) * width * 3;
       for (int x = 0; x < width; ++x) {
-        const int mx = width - 1 - x;
+        const int mx = std::min(width - 1 - x, std::max(0, even_width - 1));
         const int pair = (mx & ~1) * 2;
         const int yy = (mx & 1) == 0 ? src_row[pair + 0] : src_row[pair + 2];
         const int uu = src_row[pair + 1];
@@ -284,6 +306,7 @@ void ConvertAndMirrorFrame(const uint8_t* data, size_t byte_len, int width,
       prev[di + 3] = 255;
     }
   }
+  return true;
 }
 
 }  // namespace
@@ -344,31 +367,54 @@ std::vector<CameraDeviceDescriptor> MfCameraCapture::ListDevices() {
 bool MfCameraCapture::Start(int camera_index, FrameCallback on_frame,
                             std::string* error_out) {
   Stop();
+
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
   on_frame_ = std::move(on_frame);
   stop_requested_.store(false);
-  startup_state_.store(0);
-  startup_error_.clear();
+  {
+    std::lock_guard<std::mutex> s_lock(startup_mutex_);
+    startup_state_ = 0;
+    startup_error_.clear();
+  }
 
   worker_ = std::thread(&MfCameraCapture::WorkerLoop, this, camera_index);
 
-  // Wait up to 4 seconds for camera initialization result
-  for (int i = 0; i < 200 && startup_state_.load() == 0; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  }
+  // Wait up to 4 seconds for camera initialization result (or early cancel)
+  {
+    std::unique_lock<std::mutex> s_lock(startup_mutex_);
+    startup_cv_.wait_for(s_lock, std::chrono::seconds(4), [this]() {
+      return startup_state_ != 0 || stop_requested_.load();
+    });
 
-  if (startup_state_.load() != 1) {
-    if (error_out != nullptr) {
-      *error_out = startup_error_.empty() ? "Timed out opening webcam."
-                                          : startup_error_;
+    if (startup_state_ != 1 || stop_requested_.load()) {
+      if (error_out != nullptr) {
+        if (stop_requested_.load()) {
+          *error_out = "Hand tracking startup was cancelled.";
+        } else {
+          *error_out = startup_error_.empty() ? "Timed out opening webcam."
+                                              : startup_error_;
+        }
+      }
+      s_lock.unlock();
+      stop_requested_.store(true);
+      if (worker_.joinable()) {
+        worker_.join();
+      }
+      running_.store(false);
+      return false;
     }
-    Stop();
-    return false;
   }
   return true;
 }
 
-void MfCameraCapture::Stop() {
+void MfCameraCapture::RequestStop() {
   stop_requested_.store(true);
+  startup_cv_.notify_all();
+}
+
+void MfCameraCapture::Stop() {
+  RequestStop();
+  std::lock_guard<std::mutex> lock(lifecycle_mutex_);
   if (worker_.joinable()) {
     worker_.join();
   }
@@ -379,9 +425,17 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
   const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool need_co_uninit = SUCCEEDED(co_hr);
 
+  auto signal_startup = [&](int state, const std::string& err) {
+    {
+      std::lock_guard<std::mutex> s_lock(startup_mutex_);
+      startup_state_ = state;
+      startup_error_ = err;
+    }
+    startup_cv_.notify_all();
+  };
+
   if (FAILED(MFStartup(MF_VERSION))) {
-    startup_error_ = "Windows Media Foundation initialization failed.";
-    startup_state_.store(-1);
+    signal_startup(-1, "Windows Media Foundation initialization failed.");
     if (need_co_uninit) CoUninitialize();
     return;
   }
@@ -396,8 +450,7 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
           MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)) ||
       FAILED(MFEnumDeviceSources(enum_attrs, &devices, &count)) || count == 0) {
     SafeRelease(&enum_attrs);
-    startup_error_ = "No webcam detected on this PC.";
-    startup_state_.store(-1);
+    signal_startup(-1, "No webcam detected on this PC.");
     MFShutdown();
     if (need_co_uninit) CoUninitialize();
     return;
@@ -417,9 +470,8 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
   SafeRelease(&enum_attrs);
 
   if (FAILED(hr) || source == nullptr) {
-    startup_error_ =
-        "Could not activate webcam (it may be in use by another app).";
-    startup_state_.store(-1);
+    signal_startup(
+        -1, "Could not activate webcam (it may be in use by another app).");
     MFShutdown();
     if (need_co_uninit) CoUninitialize();
     return;
@@ -438,8 +490,7 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
   SafeRelease(&source);
 
   if (FAILED(hr) || reader == nullptr) {
-    startup_error_ = "Failed to create MediaFoundation video reader.";
-    startup_state_.store(-1);
+    signal_startup(-1, "Failed to create MediaFoundation video reader.");
     MFShutdown();
     if (need_co_uninit) CoUninitialize();
     return;
@@ -453,15 +504,14 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
   int stride = 0;
   if (!ConfigureOutputFormat(reader, &subtype, &width, &height, &stride)) {
     SafeRelease(&reader);
-    startup_error_ = "Webcam video pixel format is unsupported.";
-    startup_state_.store(-1);
+    signal_startup(-1, "Webcam video pixel format is unsupported.");
     MFShutdown();
     if (need_co_uninit) CoUninitialize();
     return;
   }
 
   running_.store(true);
-  startup_state_.store(1);
+  signal_startup(1, "");
 
   MirroredRgbFrame reusable_frame;
 
@@ -475,12 +525,20 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
         static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &stream_idx,
         &flags, &ll_time, &sample);
 
-    if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR) != 0) {
+    if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR) != 0 ||
+        (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
       SafeRelease(&sample);
       break;
     }
 
-    if (sample != nullptr) {
+    if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
+      if (!ConfigureOutputFormat(reader, &subtype, &width, &height, &stride)) {
+        SafeRelease(&sample);
+        break;
+      }
+    }
+
+    if (sample != nullptr && !stop_requested_.load()) {
       IMFMediaBuffer* media_buf = nullptr;
       if (SUCCEEDED(sample->ConvertToContiguousBuffer(&media_buf)) &&
           media_buf != nullptr) {
@@ -494,11 +552,13 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
                   std::chrono::steady_clock::now().time_since_epoch())
                   .count();
           reusable_frame.timestamp_ms = now_ms;
-          ConvertAndMirrorFrame(raw_ptr, static_cast<size_t>(cur_len), width,
-                                height, stride, subtype, &reusable_frame);
+          const bool converted = ConvertAndMirrorFrame(
+              raw_ptr, static_cast<size_t>(cur_len), width, height, stride,
+              subtype, &reusable_frame);
           media_buf->Unlock();
 
-          if (on_frame_ && !reusable_frame.rgb.empty()) {
+          if (converted && !stop_requested_.load() && on_frame_ &&
+              !reusable_frame.rgb.empty()) {
             on_frame_(reusable_frame);
           }
         }
@@ -506,6 +566,7 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
       }
       SafeRelease(&sample);
     } else {
+      SafeRelease(&sample);
       std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
   }

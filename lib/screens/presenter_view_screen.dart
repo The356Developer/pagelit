@@ -34,6 +34,8 @@ class PresenterViewScreen extends StatefulWidget {
     this.initialSlideIndex = 0,
     this.enableAnimations = true,
     this.autoLaunchProjector = true,
+    this.initialStartHandTracking = false,
+    this.initialOpenPhoneRemote = false,
   });
 
   final PresentationDeck deck;
@@ -42,6 +44,8 @@ class PresenterViewScreen extends StatefulWidget {
   final int initialSlideIndex;
   final bool enableAnimations;
   final bool autoLaunchProjector;
+  final bool initialStartHandTracking;
+  final bool initialOpenPhoneRemote;
 
   /// Returns the last viewed slide index so the editor tab can sync on exit.
   static Future<int?> push(
@@ -52,6 +56,8 @@ class PresenterViewScreen extends StatefulWidget {
     int initialSlideIndex = 0,
     bool enableAnimations = true,
     bool autoLaunchProjector = true,
+    bool initialStartHandTracking = false,
+    bool initialOpenPhoneRemote = false,
   }) {
     return Navigator.of(context).push<int>(
       MaterialPageRoute<int>(
@@ -62,6 +68,8 @@ class PresenterViewScreen extends StatefulWidget {
           initialSlideIndex: initialSlideIndex,
           enableAnimations: enableAnimations,
           autoLaunchProjector: autoLaunchProjector,
+          initialStartHandTracking: initialStartHandTracking,
+          initialOpenPhoneRemote: initialOpenPhoneRemote,
         ),
       ),
     );
@@ -115,6 +123,17 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
     }
     if (_isDesktop) {
       _session.registerInputSource(PhoneRemoteServer.instance);
+      unawaited(
+        PhoneRemoteServer.instance
+            .start(
+              sessionTitle: EncodingUtils.cleanDisplayName(widget.title),
+            )
+            .then((info) {
+          if (info != null && mounted) {
+            PhoneRemoteServer.instance.broadcastState(_session.value);
+          }
+        }),
+      );
     }
     HandTrackingPrefs.showProjectorDot.addListener(_onProjectorDotPrefChanged);
 
@@ -143,6 +162,20 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
     _initDisplaysAndProjector();
     _displaysChangedSub =
         DisplayService.instance.onDisplaysChanged.listen(_handleDisplaysChanged);
+
+    if (widget.initialStartHandTracking || widget.initialOpenPhoneRemote) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (widget.initialStartHandTracking &&
+            HandTrackingService.instance.isSupported &&
+            !HandTrackingService.instance.isRunning.value) {
+          _toggleHandTracking();
+        }
+        if (widget.initialOpenPhoneRemote && _isDesktop) {
+          _openPhoneRemotePairingDialog();
+        }
+      });
+    }
   }
 
   @override
@@ -288,16 +321,24 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
     await _openProjectorOnIndex(0, windowed: true);
   }
 
+  bool _togglingHandTracking = false;
+
   Future<void> _toggleHandTracking() async {
-    final ht = HandTrackingService.instance;
-    if (!ht.isSupported) return;
-    if (ht.isRunning.value) {
-      await ht.stop();
-      _session.updateGestureFeedback(hudState: GestureHudState.off);
-    } else {
-      final cams = await ht.listCameras();
-      if (mounted) setState(() => _cameras = cams);
-      await ht.start();
+    if (_togglingHandTracking) return;
+    _togglingHandTracking = true;
+    try {
+      final ht = HandTrackingService.instance;
+      if (!ht.isSupported) return;
+      if (ht.isRunning.value) {
+        await ht.stop();
+        _session.updateGestureFeedback(hudState: GestureHudState.off);
+      } else {
+        final cams = await ht.listCameras();
+        if (mounted) setState(() => _cameras = cams);
+        await ht.start();
+      }
+    } finally {
+      _togglingHandTracking = false;
     }
   }
 
@@ -343,7 +384,9 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
 
   Future<void> _openPhoneRemotePairingDialog() async {
     final server = PhoneRemoteServer.instance;
-    final info = await server.start();
+    final info = await server.start(
+      sessionTitle: EncodingUtils.cleanDisplayName(widget.title),
+    );
     server.broadcastState(_session.value);
     if (!mounted) return;
 
@@ -379,7 +422,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
                   ),
                   SizedBox(width: 10),
                   Text(
-                    'Pair Mobile Remote',
+                    'Connect Your Phone',
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: 17,
@@ -394,7 +437,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     const Text(
-                      'Open Pagelit on your phone, tap the Remote icon in the top bar, and scan this QR code on the same Wi-Fi.',
+                      'Open Pagelit on your phone and tap Remote — it will find and connect to this PC automatically on the same Wi-Fi, or scan this QR code.',
                       style: TextStyle(
                         color: Colors.white70,
                         fontSize: 12.5,
@@ -878,11 +921,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
           if (hasMultiMonitors) ...[
             _ToolbarChipButton(
               icon: Icons.swap_horiz_rounded,
-              label: projectorOpen &&
-                      _projectorDisplayIndex >= 0 &&
-                      _projectorDisplayIndex < _displays.length
-                  ? 'Swap Screens (Screen ${_projectorDisplayIndex + 1})'
-                  : 'Project on Screen 2',
+              label: projectorOpen ? 'Swap Screens' : 'Show on Screen 2',
               active: projectorOpen,
               activeColor: const Color(0xFF3B82F6),
               onTap: _swapDisplays,
@@ -891,7 +930,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
           ] else if (_isDesktop && ProjectorWindowService.instance.isSupported) ...[
             _ToolbarChipButton(
               icon: Icons.picture_in_picture_alt_rounded,
-              label: projectorOpen ? 'Close Test Projector' : 'Pop-Out Projector',
+              label: projectorOpen ? 'Close Preview' : 'Preview Window',
               active: projectorOpen,
               activeColor: const Color(0xFF3B82F6),
               onTap: _toggleWindowedProjectorPreview,
@@ -899,57 +938,27 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
             const SizedBox(width: 8),
           ],
 
-          // Black / White Screen Toggles
-          _ToolbarChipButton(
-            icon: Icons.tv_off_rounded,
-            label: 'Black (B)',
-            active: snap.blackoutMode == BlackoutMode.black,
-            activeColor: const Color(0xFFF59E0B),
-            onTap: () => _session.dispatch(
-              const ToggleBlackoutCommand(BlackoutMode.black),
-            ),
-          ),
-          const SizedBox(width: 6),
-          _ToolbarChipButton(
-            icon: Icons.wb_sunny_outlined,
-            label: 'White (W)',
-            active: snap.blackoutMode == BlackoutMode.white,
-            activeColor: const Color(0xFFF59E0B),
-            onTap: () => _session.dispatch(
-              const ToggleBlackoutCommand(BlackoutMode.white),
-            ),
-          ),
-          const SizedBox(width: 10),
-
-          // 2–3m Far-Field Hand Tracking Controls
+          // Hand Gestures Toggle
           if (HandTrackingService.instance.isSupported) ...[
             _ToolbarChipButton(
               icon: htRunning
                   ? Icons.front_hand_rounded
                   : Icons.back_hand_outlined,
               label: !htRunning
-                  ? '2–3m Hand Control'
+                  ? 'Hand Gestures'
                   : htFrame.phase == ClutchTrackingPhase.armed
-                      ? 'ARMED • SWIPE'
-                      : 'Hand Active',
+                      ? 'Ready — Wave!'
+                      : 'Gestures On',
               active: htRunning,
               activeColor: htFrame.phase == ClutchTrackingPhase.armed
                   ? const Color(0xFF10B981)
                   : const Color(0xFF059669),
               onTap: _toggleHandTracking,
             ),
-            IconButton(
-              tooltip: 'Hand tracking settings',
-              icon: const Icon(
-                Icons.tune_rounded,
-                size: 18,
-                color: Colors.white70,
-              ),
-              onPressed: _openHandTrackingSettingsSheet,
-            ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 8),
           ],
 
+          // Phone Remote Toggle / QR
           if (_isDesktop) ...[
             ValueListenableBuilder<PhoneRemoteServerInfo?>(
               valueListenable: PhoneRemoteServer.instance.serverInfo,
@@ -978,21 +987,142 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
                 );
               },
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 8),
           ],
 
-          IconButton(
-            tooltip: _showFilmstrip ? 'Hide filmstrip' : 'Show filmstrip',
-            icon: Icon(
-              _showFilmstrip
-                  ? Icons.view_carousel_rounded
-                  : Icons.view_carousel_outlined,
-              size: 19,
-              color: Colors.white70,
+          // Secondary Tools Menu (Black/White screen, Slide Strip, Gesture Settings)
+          PopupMenuButton<String>(
+            tooltip: 'More tools',
+            color: const Color(0xFF252932),
+            onSelected: (value) {
+              switch (value) {
+                case 'black':
+                  _session.dispatch(
+                    const ToggleBlackoutCommand(BlackoutMode.black),
+                  );
+                  break;
+                case 'white':
+                  _session.dispatch(
+                    const ToggleBlackoutCommand(BlackoutMode.white),
+                  );
+                  break;
+                case 'filmstrip':
+                  setState(() => _showFilmstrip = !_showFilmstrip);
+                  break;
+                case 'gesture_settings':
+                  _openHandTrackingSettingsSheet();
+                  break;
+              }
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem<String>(
+                value: 'black',
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.tv_off_rounded,
+                      size: 18,
+                      color: snap.blackoutMode == BlackoutMode.black
+                          ? const Color(0xFFF59E0B)
+                          : Colors.white70,
+                    ),
+                    const SizedBox(width: 10),
+                    const Text(
+                      'Black Screen (B)',
+                      style: TextStyle(color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'white',
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.wb_sunny_outlined,
+                      size: 18,
+                      color: snap.blackoutMode == BlackoutMode.white
+                          ? const Color(0xFFF59E0B)
+                          : Colors.white70,
+                    ),
+                    const SizedBox(width: 10),
+                    const Text(
+                      'White Screen (W)',
+                      style: TextStyle(color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                value: 'filmstrip',
+                child: Row(
+                  children: [
+                    Icon(
+                      _showFilmstrip
+                          ? Icons.visibility_off_outlined
+                          : Icons.view_carousel_outlined,
+                      size: 18,
+                      color: Colors.white70,
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      _showFilmstrip ? 'Hide Slide Strip' : 'Show Slide Strip',
+                      style: const TextStyle(color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+              if (HandTrackingService.instance.isSupported)
+                const PopupMenuItem<String>(
+                  value: 'gesture_settings',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.tune_rounded,
+                        size: 18,
+                        color: Colors.white70,
+                      ),
+                      SizedBox(width: 10),
+                      Text(
+                        'Gesture Settings',
+                        style: TextStyle(color: Colors.white),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+            child: Container(
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              decoration: BoxDecoration(
+                color: snap.blackoutMode != BlackoutMode.none
+                    ? const Color(0xFFF59E0B).withValues(alpha: 0.18)
+                    : const Color(0xFF252932),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: snap.blackoutMode != BlackoutMode.none
+                      ? const Color(0xFFF59E0B)
+                      : const Color(0xFF333947),
+                ),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.more_horiz_rounded, size: 17, color: Colors.white70),
+                  SizedBox(width: 5),
+                  Text(
+                    'Tools',
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
             ),
-            onPressed: () => setState(() => _showFilmstrip = !_showFilmstrip),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 8),
           FilledButton.icon(
             style: FilledButton.styleFrom(
               backgroundColor: const Color(0xFFDC2626),
@@ -1002,7 +1132,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
             ),
             onPressed: _exitPresenterMode,
             icon: const Icon(Icons.stop_circle_outlined, size: 17),
-            label: const Text('End Show'),
+            label: const Text('End'),
           ),
         ],
       ),
@@ -1013,15 +1143,15 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
     final (bg, text) = switch (htFrame.phase) {
       ClutchTrackingPhase.swipeNext => (
           const Color(0xFF059669),
-          'NEXT SLIDE / STEP  >>',
+          'Next Slide  >>',
         ),
       ClutchTrackingPhase.swipePrev => (
           const Color(0xFF0284C7),
-          '<<  PREVIOUS SLIDE / STEP',
+          '<<  Previous Slide',
         ),
       _ => (
           const Color(0xFF10B981),
-          'PALM ARMED — SWIPE HAND TO SWITCH SLIDE',
+          'Hand Ready — Wave Left or Right',
         ),
     };
 
@@ -1245,7 +1375,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
                 ? () => _session.dispatch(const PrevStepCommand())
                 : null,
             icon: const Icon(Icons.chevron_left_rounded, size: 22),
-            label: const Text('Previous'),
+            label: const Text('Back'),
           ),
           const Spacer(),
           Text(

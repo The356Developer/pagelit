@@ -94,6 +94,11 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         vision_plugin_->DispatchPendingObservationOnUiThread();
       }
       return 0;
+    case kWmVisionStartComplete:
+      if (vision_plugin_) {
+        vision_plugin_->DispatchStartCompleteOnUiThread();
+      }
+      return 0;
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);

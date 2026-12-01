@@ -73,7 +73,22 @@ VisionPlugin::VisionPlugin(HWND primary_hwnd,
 }
 
 VisionPlugin::~VisionPlugin() {
-  StopInternal();
+  shutting_down_.store(true);
+  start_cancelled_.store(true);
+  camera_.RequestStop();
+  UnregisterTexture();
+  if (start_thread_.joinable()) {
+    start_thread_.join();
+  }
+  if (stop_thread_.joinable()) {
+    stop_thread_.join();
+  }
+  camera_.Stop();
+  obs_pending_.store(false);
+  {
+    std::lock_guard<std::mutex> lock(start_mutex_);
+    pending_start_result_.reset();
+  }
   if (channel_) {
     channel_->SetMethodCallHandler(nullptr);
   }
@@ -106,17 +121,31 @@ std::wstring VisionPlugin::ResolveAssetModelPath(
   return (std::filesystem::current_path() / relative_asset).wstring();
 }
 
-void VisionPlugin::StopInternal() {
-  camera_.Stop();
+void VisionPlugin::UnregisterTexture() {
   obs_pending_.store(false);
-  if (texture_id_ >= 0 && texture_registrar_ != nullptr) {
+  const int64_t tid = texture_id_.exchange(-1);
+  if (tid >= 0 && texture_registrar_ != nullptr) {
     FlutterDesktopTextureRegistrarUnregisterExternalTexture(
-        texture_registrar_, texture_id_, nullptr, nullptr);
-    texture_id_ = -1;
+        texture_registrar_, tid, nullptr, nullptr);
   }
 }
 
+void VisionPlugin::ScheduleAsyncCameraStop() {
+  camera_.RequestStop();
+  UnregisterTexture();
+  if (shutting_down_.load()) return;
+  std::thread prev_stop = std::move(stop_thread_);
+  stop_thread_ = std::thread([this, prev_stop = std::move(prev_stop)]() mutable {
+    if (prev_stop.joinable()) {
+      prev_stop.join();
+    }
+    camera_.Stop();
+  });
+}
+
 void VisionPlugin::OnCameraFrame(const MirroredRgbFrame& frame) {
+  if (start_cancelled_.load() || shutting_down_.load()) return;
+
   if (!frame.preview_rgba.empty()) {
     {
       std::lock_guard<std::mutex> lock(preview_mutex_);
@@ -127,13 +156,15 @@ void VisionPlugin::OnCameraFrame(const MirroredRgbFrame& frame) {
         front_rgba_ = frame.preview_rgba;
       }
     }
-    if (texture_id_ >= 0 && texture_registrar_ != nullptr) {
+    const int64_t tid = texture_id_.load();
+    if (tid >= 0 && texture_registrar_ != nullptr) {
       FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
-          texture_registrar_, texture_id_);
+          texture_registrar_, tid);
     }
   }
 
   VisionObservation obs = tracker_.ProcessFrame(frame);
+  if (start_cancelled_.load() || shutting_down_.load()) return;
   {
     std::lock_guard<std::mutex> lock(obs_mutex_);
     latest_obs_ = obs;
@@ -149,7 +180,7 @@ void VisionPlugin::OnCameraFrame(const MirroredRgbFrame& frame) {
 
 void VisionPlugin::DispatchPendingObservationOnUiThread() {
   obs_pending_.store(false);
-  if (!event_sink_) return;
+  if (shutting_down_.load() || start_cancelled_.load() || !event_sink_) return;
 
   VisionObservation obs;
   {
@@ -226,68 +257,156 @@ void VisionPlugin::HandleMethodCall(
   }
 
   if (method == "start") {
+    if (start_in_progress_.load()) {
+      flutter::EncodableMap resp;
+      resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
+      resp[flutter::EncodableValue("error")] =
+          flutter::EncodableValue("Hand tracking is already starting.");
+      result->Success(flutter::EncodableValue(resp));
+      return;
+    }
+
     int cam_index = 0;
     if (const auto* args =
             std::get_if<flutter::EncodableMap>(call.arguments())) {
       cam_index = GetIntArg(*args, "cameraIndex", 0);
     }
 
-    StopInternal();
+    camera_.RequestStop();
+    UnregisterTexture();
 
-    if (!tracker_.IsInitialized()) {
-      const std::wstring pose_path =
-          ResolveAssetModelPath(L"assets\\models\\movenet_lightning.onnx");
-      const std::wstring hand_path =
-          ResolveAssetModelPath(L"assets\\models\\hand_landmark.onnx");
-      std::string ort_err;
-      if (!tracker_.Initialize(pose_path, hand_path, &ort_err)) {
-        flutter::EncodableMap resp;
-        resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
-        resp[flutter::EncodableValue("error")] = flutter::EncodableValue(
-            "ONNX vision init failed: " + ort_err);
-        result->Success(flutter::EncodableValue(resp));
-        return;
-      }
-    }
-
-    if (texture_registrar_ != nullptr && texture_id_ < 0) {
+    if (texture_registrar_ != nullptr && texture_id_.load() < 0) {
       FlutterDesktopTextureInfo info = {};
       info.type = kFlutterDesktopPixelBufferTexture;
       info.pixel_buffer_config.callback = &VisionPlugin::CopyPixelBufferCallback;
       info.pixel_buffer_config.user_data = this;
-      texture_id_ = FlutterDesktopTextureRegistrarRegisterExternalTexture(
-          texture_registrar_, &info);
+      texture_id_.store(FlutterDesktopTextureRegistrarRegisterExternalTexture(
+          texture_registrar_, &info));
     }
 
-    std::string cam_err;
-    if (!camera_.Start(
-            cam_index,
-            [this](const MirroredRgbFrame& frame) { OnCameraFrame(frame); },
-            &cam_err)) {
-      StopInternal();
-      flutter::EncodableMap resp;
-      resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(false);
-      resp[flutter::EncodableValue("error")] =
-          flutter::EncodableValue(cam_err);
-      result->Success(flutter::EncodableValue(resp));
-      return;
+    {
+      std::lock_guard<std::mutex> lock(start_mutex_);
+      pending_start_result_ = std::move(result);
+      pending_start_ok_ = false;
+      pending_start_gpu_ = false;
+      pending_start_error_.clear();
     }
 
-    flutter::EncodableMap resp;
-    resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(true);
-    resp[flutter::EncodableValue("textureId")] =
-        flutter::EncodableValue(texture_id_);
-    resp[flutter::EncodableValue("usingGpu")] =
-        flutter::EncodableValue(tracker_.IsUsingGpu());
-    result->Success(flutter::EncodableValue(resp));
+    start_cancelled_.store(false);
+    start_in_progress_.store(true);
+
+    std::thread prev_start = std::move(start_thread_);
+    std::thread prev_stop = std::move(stop_thread_);
+    start_thread_ = std::thread(
+        [this, cam_index, prev_start = std::move(prev_start),
+         prev_stop = std::move(prev_stop)]() mutable {
+          if (prev_start.joinable()) prev_start.join();
+          if (prev_stop.joinable()) prev_stop.join();
+          camera_.Stop();
+
+          const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+          const bool need_co_uninit = SUCCEEDED(co_hr);
+
+          bool ok = false;
+          bool used_gpu = false;
+          std::string err;
+
+          if (!start_cancelled_.load() && !shutting_down_.load() &&
+              !tracker_.IsInitialized()) {
+            const std::wstring pose_path = ResolveAssetModelPath(
+                L"assets\\models\\movenet_lightning.onnx");
+            const std::wstring hand_path =
+                ResolveAssetModelPath(L"assets\\models\\hand_landmark.onnx");
+            std::string ort_err;
+            if (!tracker_.Initialize(pose_path, hand_path, &ort_err)) {
+              err = "ONNX vision init failed: " + ort_err;
+            }
+          }
+
+          if (err.empty() && !start_cancelled_.load() &&
+              !shutting_down_.load()) {
+            std::string cam_err;
+            if (camera_.Start(
+                    cam_index,
+                    [this](const MirroredRgbFrame& frame) {
+                      OnCameraFrame(frame);
+                    },
+                    &cam_err)) {
+              ok = true;
+              used_gpu = tracker_.IsUsingGpu();
+            } else {
+              err = cam_err;
+            }
+          } else if (err.empty() &&
+                     (start_cancelled_.load() || shutting_down_.load())) {
+            err = "Hand tracking startup was cancelled.";
+          }
+
+          if (need_co_uninit) {
+            CoUninitialize();
+          }
+
+          {
+            std::lock_guard<std::mutex> lock(start_mutex_);
+            pending_start_ok_ = ok;
+            pending_start_gpu_ = used_gpu;
+            pending_start_error_ = std::move(err);
+          }
+
+          if (primary_hwnd_ != nullptr && !shutting_down_.load()) {
+            PostMessageW(primary_hwnd_, kWmVisionStartComplete, 0, 0);
+          } else {
+            start_in_progress_.store(false);
+          }
+        });
     return;
   }
 
   if (method == "stop") {
-    StopInternal();
+    start_cancelled_.store(true);
+    ScheduleAsyncCameraStop();
     result->Success();
     return;
   }
 
   result->NotImplemented();
+}
+
+void VisionPlugin::DispatchStartCompleteOnUiThread() {
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
+  bool ok = false;
+  bool used_gpu = false;
+  std::string err;
+  {
+    std::lock_guard<std::mutex> lock(start_mutex_);
+    result = std::move(pending_start_result_);
+    ok = pending_start_ok_;
+    used_gpu = pending_start_gpu_;
+    err = pending_start_error_;
+  }
+
+  const bool cancelled = start_cancelled_.load() || shutting_down_.load();
+  if (!ok || cancelled) {
+    ScheduleAsyncCameraStop();
+    ok = false;
+    if (err.empty() && cancelled) {
+      err = "Hand tracking startup was cancelled.";
+    }
+  }
+
+  start_in_progress_.store(false);
+
+  if (result) {
+    flutter::EncodableMap resp;
+    resp[flutter::EncodableValue("ok")] = flutter::EncodableValue(ok);
+    if (ok) {
+      resp[flutter::EncodableValue("textureId")] =
+          flutter::EncodableValue(texture_id_.load());
+      resp[flutter::EncodableValue("usingGpu")] =
+          flutter::EncodableValue(used_gpu);
+    } else {
+      resp[flutter::EncodableValue("error")] = flutter::EncodableValue(err);
+    }
+    result->Success(flutter::EncodableValue(resp));
+  }
 }

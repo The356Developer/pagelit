@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -6,6 +7,7 @@ import 'package:flutter/foundation.dart';
 
 import '../session/session_input_source.dart';
 import '../session/session_models.dart';
+import 'lan_discovery_helper.dart';
 
 /// Connection details displayed as a QR code and manual fallback on the PC.
 class PhoneRemoteServerInfo {
@@ -50,8 +52,23 @@ class PhoneRemoteServer implements SessionInputSource {
   final Set<WebSocket> _clients = {};
   SessionCommandSink? _sink;
   SessionStateSnapshot? _latestSnapshot;
+  String _sessionTitle = '';
+  String _hostId = '';
+  bool _discoveryActive = false;
 
   bool get isRunning => _server != null;
+
+  void setSessionTitle(String title) {
+    _sessionTitle = title;
+    final info = serverInfo.value;
+    if (_discoveryActive && info != null) {
+      RemoteDiscoveryService.instance.updateAnnouncedSession(
+        presentationTitle: _sessionTitle,
+        serverPort: info.port,
+        token: info.token,
+      );
+    }
+  }
 
   @override
   void attach(SessionCommandSink onCommand) {
@@ -64,8 +81,35 @@ class PhoneRemoteServer implements SessionInputSource {
   }
 
   /// Starts listening on all IPv4 interfaces if not already running.
-  Future<PhoneRemoteServerInfo?> start() async {
-    if (_server != null) return serverInfo.value;
+  Future<PhoneRemoteServerInfo?> start({
+    String sessionTitle = '',
+    bool enableDiscovery = true,
+  }) async {
+    if (sessionTitle.isNotEmpty) {
+      _sessionTitle = sessionTitle;
+    }
+    if (_server != null) {
+      final existing = serverInfo.value;
+      if (existing != null && enableDiscovery && !_discoveryActive) {
+        _discoveryActive = true;
+        unawaited(
+          RemoteDiscoveryService.instance.startAnnouncing(
+            hostId: _hostId,
+            pcName: _safeHostname(),
+            presentationTitle: _sessionTitle,
+            serverPort: existing.port,
+            token: existing.token,
+          ),
+        );
+      } else if (existing != null && _discoveryActive) {
+        RemoteDiscoveryService.instance.updateAnnouncedSession(
+          presentationTitle: _sessionTitle,
+          serverPort: existing.port,
+          token: existing.token,
+        );
+      }
+      return existing;
+    }
     lastError.value = null;
 
     try {
@@ -86,6 +130,7 @@ class PhoneRemoteServer implements SessionInputSource {
 
       _server = server;
       final token = _generatePin();
+      _hostId = 'pc_${DateTime.now().microsecondsSinceEpoch}';
       final hosts = await _discoverLanIps();
       final info = PhoneRemoteServerInfo(
         hosts: hosts,
@@ -105,6 +150,19 @@ class PhoneRemoteServer implements SessionInputSource {
           }
         },
       );
+
+      if (enableDiscovery) {
+        _discoveryActive = true;
+        unawaited(
+          RemoteDiscoveryService.instance.startAnnouncing(
+            hostId: _hostId,
+            pcName: _safeHostname(),
+            presentationTitle: _sessionTitle,
+            serverPort: info.port,
+            token: info.token,
+          ),
+        );
+      }
       return info;
     } catch (e) {
       lastError.value = e.toString();
@@ -129,6 +187,10 @@ class PhoneRemoteServer implements SessionInputSource {
   Future<void> stop() async {
     final server = _server;
     _server = null;
+    if (_discoveryActive) {
+      _discoveryActive = false;
+      await RemoteDiscoveryService.instance.stop();
+    }
     for (final ws in List<WebSocket>.from(_clients)) {
       try {
         await ws.close();
@@ -162,6 +224,25 @@ class PhoneRemoteServer implements SessionInputSource {
       req.response
         ..statusCode = HttpStatus.ok
         ..write('pagelit-remote')
+        ..close();
+      return;
+    }
+
+    if (req.uri.path == '/discover') {
+      final info = serverInfo.value;
+      final payload = jsonEncode({
+        'protocol': RemoteDiscoveryService.protocolTag,
+        'id': _hostId,
+        'pcName': _safeHostname(),
+        'title': _sessionTitle,
+        'host': info?.primaryHost ?? '',
+        'port': info?.port ?? _server?.port ?? preferredPort,
+        'token': expectedToken,
+      });
+      req.response
+        ..statusCode = HttpStatus.ok
+        ..headers.contentType = ContentType.json
+        ..write(payload)
         ..close();
       return;
     }
@@ -242,52 +323,19 @@ class PhoneRemoteServer implements SessionInputSource {
     return n.toString();
   }
 
-  static Future<List<String>> _discoverLanIps() async {
-    final preferred = <String>[];
-    final secondary = <String>[];
-
+  static String _safeHostname() {
     try {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-        includeLoopback: false,
-        includeLinkLocal: false,
-      );
-      for (final iface in interfaces) {
-        final nameLower = iface.name.toLowerCase();
-        final isVirtual = nameLower.contains('vethernet') ||
-            nameLower.contains('wsl') ||
-            nameLower.contains('hyper-v') ||
-            nameLower.contains('virtualbox') ||
-            nameLower.contains('vmware') ||
-            nameLower.contains('loopback');
-
-        for (final addr in iface.addresses) {
-          final ip = addr.address;
-          if (ip.startsWith('169.254.') || ip == '127.0.0.1') continue;
-          if (!isVirtual &&
-              (ip.startsWith('192.168.') ||
-                  ip.startsWith('10.') ||
-                  _isPrivate172(ip))) {
-            preferred.add(ip);
-          } else {
-            secondary.add(ip);
-          }
-        }
-      }
+      final h = Platform.localHostname.trim();
+      if (h.isNotEmpty) return h;
     } catch (_) {}
-
-    final result = [...preferred, ...secondary];
-    if (result.isEmpty) {
-      result.add('127.0.0.1');
-    }
-    return result;
+    return 'Pagelit PC';
   }
 
-  static bool _isPrivate172(String ip) {
-    if (!ip.startsWith('172.')) return false;
-    final parts = ip.split('.');
-    if (parts.length < 2) return false;
-    final second = int.tryParse(parts[1]) ?? -1;
-    return second >= 16 && second <= 31;
+  static Future<List<String>> _discoverLanIps() async {
+    final filtered = await LanNetworkHelper.getLocalIpAddresses(
+      forceRefresh: true,
+    );
+    if (filtered.isNotEmpty) return filtered;
+    return ['127.0.0.1'];
   }
 }

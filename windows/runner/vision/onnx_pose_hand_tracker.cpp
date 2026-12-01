@@ -322,8 +322,8 @@ bool OnnxPoseHandTracker::RunPoseStage(const MirroredRgbFrame& frame,
 
   const float scale = std::min(static_cast<float>(pose_w_) / frame.width,
                                static_cast<float>(pose_h_) / frame.height);
-  const int scaled_w = static_cast<int>(std::round(frame.width * scale));
-  const int scaled_h = static_cast<int>(std::round(frame.height * scale));
+  const int scaled_w = std::max(1, static_cast<int>(std::round(frame.width * scale)));
+  const int scaled_h = std::max(1, static_cast<int>(std::round(frame.height * scale)));
   const int pad_x = (pose_w_ - scaled_w) / 2;
   const int pad_y = (pose_h_ - scaled_h) / 2;
 
@@ -611,6 +611,9 @@ void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
 
   if (st != nullptr) {
     ort_->ReleaseStatus(st);
+    for (OrtValue* v : out_tensors) {
+      if (v != nullptr) ort_->ReleaseValue(v);
+    }
     return;
   }
 
@@ -702,7 +705,11 @@ VisionObservation OnnxPoseHandTracker::ProcessFrame(
   prev_frame_ts_ms_ = frame.timestamp_ms;
   obs.fps = smoothed_fps_;
 
-  if (!initialized_ || frame.rgb.empty()) return obs;
+  if (!initialized_ || frame.width <= 0 || frame.height <= 0 ||
+      frame.rgb.size() <
+          static_cast<size_t>(frame.width) * frame.height * 3) {
+    return obs;
+  }
 
   if (!RunPoseStage(frame, &obs)) {
     active_side_ = 0;

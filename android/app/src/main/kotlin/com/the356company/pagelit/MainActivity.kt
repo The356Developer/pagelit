@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
@@ -32,6 +33,8 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     private val channelName = "pagelit/deeplink"
     private val devicePdfsChannelName = "pagelit/device_pdfs"
+    private val remoteNetChannelName = "pagelit/remote_net"
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     /** Supported document extensions (PDF + MS Office). */
     private val supportedExtensions = listOf(".pdf", ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt")
@@ -125,8 +128,49 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, remoteNetChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "acquireMulticastLock" -> {
+                        acquireMulticastLock()
+                        result.success(true)
+                    }
+                    "releaseMulticastLock" -> {
+                        releaseMulticastLock()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         // Warm the intent before the first frame is even drawn.
         startPdfIntent(intent)
+    }
+
+    private fun acquireMulticastLock() {
+        runCatching {
+            if (multicastLock == null) {
+                val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wifi?.createMulticastLock("pagelit_remote_discovery")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) {
+                multicastLock?.acquire()
+            }
+        }
+    }
+
+    private fun releaseMulticastLock() {
+        runCatching {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        releaseMulticastLock()
+        super.onDestroy()
     }
 
     // ------------------------------------------------------------ device documents

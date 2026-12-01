@@ -51,6 +51,8 @@ class WindowsHandTrackingService implements HandTrackingService {
   final ClutchSwipeRecognizer _recognizer = ClutchSwipeRecognizer();
   StreamSubscription<dynamic>? _eventSub;
   SessionCommandSink? _commandSink;
+  bool _startInFlight = false;
+  int _lifecycleEpoch = 0;
 
   @override
   String get id => 'hand_tracking';
@@ -102,24 +104,39 @@ class WindowsHandTrackingService implements HandTrackingService {
 
   @override
   Future<bool> start({int? cameraIndex}) async {
-    await HandTrackingPrefs.ensureLoaded();
-    _errorMessage.value = null;
-
-    int resolvedIndex = cameraIndex ?? 0;
-    if (cameraIndex == null) {
-      final cams = await listCameras();
-      final preferredId = HandTrackingPrefs.preferredCameraId.value;
-      if (preferredId != null) {
-        final match = cams.where((c) => c.id == preferredId).firstOrNull;
-        if (match != null) resolvedIndex = match.index;
-      }
-    }
+    if (_startInFlight) return false;
+    _startInFlight = true;
+    final myEpoch = ++_lifecycleEpoch;
 
     try {
+      await HandTrackingPrefs.ensureLoaded();
+      if (myEpoch != _lifecycleEpoch) return false;
+      _errorMessage.value = null;
+
+      int resolvedIndex = cameraIndex ?? 0;
+      if (cameraIndex == null) {
+        final cams = await listCameras();
+        if (myEpoch != _lifecycleEpoch) return false;
+        final preferredId = HandTrackingPrefs.preferredCameraId.value;
+        if (preferredId != null) {
+          final match = cams.where((c) => c.id == preferredId).firstOrNull;
+          if (match != null) resolvedIndex = match.index;
+        }
+      }
+
       final resp = await _channel.invokeMapMethod<String, Object?>('start', {
         'cameraIndex': resolvedIndex,
       });
       final ok = (resp?['ok'] as bool?) ?? false;
+      if (myEpoch != _lifecycleEpoch) {
+        if (ok) {
+          try {
+            await _channel.invokeMethod<void>('stop');
+          } catch (_) {}
+        }
+        return false;
+      }
+
       if (!ok) {
         _errorMessage.value =
             (resp?['error'] as String?) ?? 'Could not start webcam.';
@@ -150,6 +167,8 @@ class WindowsHandTrackingService implements HandTrackingService {
       _errorMessage.value = e.message ?? 'Camera startup failed.';
       _isRunning.value = false;
       return false;
+    } finally {
+      _startInFlight = false;
     }
   }
 
@@ -172,6 +191,7 @@ class WindowsHandTrackingService implements HandTrackingService {
 
   @override
   Future<void> stop() async {
+    _lifecycleEpoch++;
     await _eventSub?.cancel();
     _eventSub = null;
     _isRunning.value = false;
