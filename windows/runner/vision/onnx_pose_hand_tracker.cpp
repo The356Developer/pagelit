@@ -652,7 +652,7 @@ void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
     }
   }
 
-  if (screen_lm != nullptr && hand_conf >= 0.42f) {
+  if (screen_lm != nullptr && hand_conf >= 0.30f) {
     obs->has_hand_landmarks = true;
     for (int k = 0; k < 21; ++k) {
       const float lx = screen_lm[k * 3 + 0];

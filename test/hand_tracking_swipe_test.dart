@@ -172,4 +172,28 @@ void main() {
     session.unregisterInputSource(service);
     session.dispose();
   });
+
+  test('ClutchSwipeRecognizer triggers on direct hand slide without pre-hold and at desk distance', () {
+    final rec = ClutchSwipeRecognizer();
+    int ts = 5000;
+
+    // Simulate desk distance (shoulders out of frame) and immediate horizontal slide without holding still
+    String? triggered;
+    for (final x in [0.65, 0.56, 0.47, 0.38, 0.29]) {
+      ts += 33;
+      final frame = rec.processRawSample(<Object?, Object?>{
+        'timestampMs': ts,
+        'personDetected': true,
+        'fps': 30.0,
+        'torsoScale': 0.35,
+        'lWrist': [x, 0.48],
+        'palm': [x, 0.48],
+      });
+      if (frame.triggeredGesture != null) {
+        triggered = frame.triggeredGesture;
+        break;
+      }
+    }
+    expect(triggered, 'next');
+  });
 }

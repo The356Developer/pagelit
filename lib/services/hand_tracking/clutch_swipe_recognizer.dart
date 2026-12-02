@@ -54,9 +54,9 @@ class OneEuroFilter1D {
 /// - Latches clutch against motion blur during fast horizontal air swipes
 /// - Rejects return strokes during post-swipe cooldown
 class ClutchSwipeRecognizer {
-  static const int _armDurationMs = 180;
-  static const int _armedTimeoutMs = 2600;
-  static const int _motionBlurGraceMs = 450;
+  static const int _armDurationMs = 100;
+  static const int _armedTimeoutMs = 2800;
+  static const int _motionBlurGraceMs = 550;
   static const int _cooldownMs = 680;
   static const int _flashHoldMs = 240;
 
@@ -126,7 +126,7 @@ class ClutchSwipeRecognizer {
       final dTip = (tip - wrist).distance;
       final dPip = (pip - wrist).distance;
       final dMcp = (mcp - wrist).distance;
-      if (dMcp > 1e-4 && dTip > 1.22 * dPip && dTip > 1.42 * dMcp) {
+      if (dMcp > 1e-4 && dTip > 1.12 * dPip && dTip > 1.28 * dMcp) {
         extended++;
       }
     }
@@ -135,7 +135,7 @@ class ClutchSwipeRecognizer {
     final palmLen = max(1e-4, (lm[9] - wrist).distance);
     final palmAspect = palmWidth / palmLen;
 
-    final isOpen = extended >= 4 && palmAspect >= 0.42;
+    final isOpen = extended >= 3 && palmAspect >= 0.34;
     return (extendedCount: extended, isOpenPalm: isOpen);
   }
 
@@ -174,7 +174,7 @@ class ClutchSwipeRecognizer {
       }
     }
 
-    if (!personDetected || (lSh == null && rSh == null)) {
+    if (!personDetected || (lSh == null && rSh == null && lWr == null && rWr == null && rawPalm == null)) {
       _armAccumMs = 0.0;
       _prevFilteredX = null;
       _state = ClutchTrackingPhase.noPerson;
@@ -186,10 +186,18 @@ class ClutchSwipeRecognizer {
       );
     }
 
-    // Compute torso scale & estimated distance in meters
-    final shLeft = lSh ?? rSh!;
-    final shRight = rSh ?? lSh!;
-    final shoulderSpan = (shLeft - shRight).distance;
+    // Compute torso scale & estimated distance in meters (with desk-distance fallback if shoulders are out of frame)
+    final double shoulderSpan;
+    final double shoulderMidY;
+    if (lSh != null || rSh != null) {
+      final shLeft = lSh ?? rSh!;
+      final shRight = rSh ?? lSh!;
+      shoulderSpan = (shLeft - shRight).distance;
+      shoulderMidY = 0.5 * (shLeft.dy + shRight.dy);
+    } else {
+      shoulderSpan = 0.28;
+      shoulderMidY = 0.55;
+    }
     final rawTorsoScale = (raw['torsoScale'] as num?)?.toDouble() ??
         max(0.12, shoulderSpan * 1.65);
     final torsoScale = rawTorsoScale.clamp(0.08, 0.65);
@@ -197,7 +205,6 @@ class ClutchSwipeRecognizer {
         ? (0.31 / shoulderSpan).clamp(0.6, 5.0)
         : (0.48 / torsoScale).clamp(0.6, 5.0);
 
-    final shoulderMidY = 0.5 * (shLeft.dy + shRight.dy);
     final activeTop = (shoulderMidY - 0.85 * torsoScale).clamp(0.02, 0.55);
     final activeBottom = (shoulderMidY + 0.82 * torsoScale).clamp(0.35, 0.90);
 
@@ -311,8 +318,8 @@ class ClutchSwipeRecognizer {
       } else {
         dispNorm = (filteredPalm.dx - _anchorX) / torsoScale;
         final safeSens = sensitivity.clamp(0.7, 1.4);
-        final dispThresh = 0.38 / safeSens;
-        final velThresh = 0.92 / safeSens;
+        final dispThresh = 0.28 / safeSens;
+        final velThresh = 0.72 / safeSens;
 
         // Re-center anchor slowly if presenter holds open palm nearly still
         if (vxNorm.abs() < 0.25 && dispNorm.abs() < 0.18) {
@@ -359,7 +366,7 @@ class ClutchSwipeRecognizer {
       }
     } else {
       // Idle / Arming transitions
-      if (inActiveZone && isOpenPalm && vxNorm.abs() < 0.90) {
+      if (inActiveZone && isOpenPalm && vxNorm.abs() < 1.80) {
         _armAccumMs += dtSec * 1000.0;
         if (_armAccumMs >= _armDurationMs) {
           _state = ClutchTrackingPhase.armed;
@@ -368,6 +375,14 @@ class ClutchSwipeRecognizer {
         } else {
           _state = ClutchTrackingPhase.arming;
         }
+      } else if (inActiveZone && vxNorm.abs() >= 1.35 / sensitivity.clamp(0.7, 1.4)) {
+        // Fast deliberate horizontal hand slide across the active zone even without holding still first
+        if (_state != ClutchTrackingPhase.arming) {
+          _anchorX = filteredPalm.dx;
+        }
+        _armAccumMs = _armDurationMs.toDouble();
+        _state = ClutchTrackingPhase.armed;
+        _armedSinceMs = nowMs;
       } else {
         _armAccumMs = max(0.0, _armAccumMs - dtSec * 1600.0);
         _state = _armAccumMs > 20.0
