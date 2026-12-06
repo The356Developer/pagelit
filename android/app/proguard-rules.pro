@@ -25,3 +25,7 @@
 # General
 -dontwarn javax.annotation.**
 -dontwarn sun.misc.Unsafe
+
+# ONNX Runtime Android
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

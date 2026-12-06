@@ -57,8 +57,8 @@ class ClutchSwipeRecognizer {
   static const int _armDurationMs = 100;
   static const int _armedTimeoutMs = 2800;
   static const int _motionBlurGraceMs = 550;
-  static const int _cooldownMs = 680;
-  static const int _flashHoldMs = 240;
+  static const int _cooldownMs = 820;
+  static const int _flashHoldMs = 260;
 
   final OneEuroFilter1D _filterX = OneEuroFilter1D();
   final OneEuroFilter1D _filterY = OneEuroFilter1D();
@@ -74,6 +74,11 @@ class ClutchSwipeRecognizer {
 
   double _anchorX = 0.5;
   double? _prevFilteredX;
+  double? _prevFilteredY;
+  double? _prevRawX;
+  double _prevVxNorm = 0.0;
+  double _fastSlideStartX = 0.5;
+  int _fastSlideFrames = 0;
   int _lastSwipeSign = 0;
 
   void reset() {
@@ -87,6 +92,11 @@ class ClutchSwipeRecognizer {
     _cooldownUntilMs = 0;
     _flashUntilMs = 0;
     _prevFilteredX = null;
+    _prevFilteredY = null;
+    _prevRawX = null;
+    _prevVxNorm = 0.0;
+    _fastSlideStartX = 0.5;
+    _fastSlideFrames = 0;
     _lastSwipeSign = 0;
   }
 
@@ -154,6 +164,8 @@ class ClutchSwipeRecognizer {
     final personDetected = (raw['personDetected'] as bool?) ?? false;
     final fps = (raw['fps'] as num?)?.toDouble() ?? 0.0;
     final usingGpu = (raw['usingGpu'] as bool?) ?? false;
+    final frameAspectRatio =
+        (raw['frameAspectRatio'] as num?)?.toDouble() ?? (16.0 / 9.0);
     final statusMsg = raw['statusMessage'] as String?;
 
     final lSh = _pt(raw['lShoulder']);
@@ -177,26 +189,32 @@ class ClutchSwipeRecognizer {
     if (!personDetected || (lSh == null && rSh == null && lWr == null && rWr == null && rawPalm == null)) {
       _armAccumMs = 0.0;
       _prevFilteredX = null;
+      _prevFilteredY = null;
+      _prevRawX = null;
+      _prevVxNorm = 0.0;
+      _fastSlideFrames = 0;
       _state = ClutchTrackingPhase.noPerson;
       return HandTrackingFrame(
         phase: ClutchTrackingPhase.noPerson,
         fps: fps,
         usingGpu: usingGpu,
-        statusMessage: statusMsg ?? 'Step into camera view (2–3m)',
+        frameAspectRatio: frameAspectRatio,
+        statusMessage: statusMsg ?? 'Show hand in view',
       );
     }
 
-    // Compute torso scale & estimated distance in meters (with desk-distance fallback if shoulders are out of frame)
+    // Compute torso scale & estimated distance in meters (with close-range phone fallback if shoulders are out of frame)
+    final bool hasShoulders = lSh != null || rSh != null;
     final double shoulderSpan;
     final double shoulderMidY;
-    if (lSh != null || rSh != null) {
+    if (hasShoulders) {
       final shLeft = lSh ?? rSh!;
       final shRight = rSh ?? lSh!;
       shoulderSpan = (shLeft - shRight).distance;
       shoulderMidY = 0.5 * (shLeft.dy + shRight.dy);
     } else {
       shoulderSpan = 0.28;
-      shoulderMidY = 0.55;
+      shoulderMidY = 0.48;
     }
     final rawTorsoScale = (raw['torsoScale'] as num?)?.toDouble() ??
         max(0.12, shoulderSpan * 1.65);
@@ -205,8 +223,12 @@ class ClutchSwipeRecognizer {
         ? (0.31 / shoulderSpan).clamp(0.6, 5.0)
         : (0.48 / torsoScale).clamp(0.6, 5.0);
 
-    final activeTop = (shoulderMidY - 0.85 * torsoScale).clamp(0.02, 0.55);
-    final activeBottom = (shoulderMidY + 0.82 * torsoScale).clamp(0.35, 0.90);
+    final activeTop = hasShoulders
+        ? (shoulderMidY - 0.85 * torsoScale).clamp(0.02, 0.55)
+        : 0.05;
+    final activeBottom = hasShoulders
+        ? (shoulderMidY + 0.88 * torsoScale).clamp(0.35, 0.92)
+        : 0.92;
 
     // Choose active raised hand (prefer palm from Stage 2, else highest raised wrist)
     Offset? candidateHand = rawPalm;
@@ -232,18 +254,31 @@ class ClutchSwipeRecognizer {
 
     Offset? filteredPalm;
     double vxNorm = 0.0;
+    double rawVxNorm = 0.0;
+    double vyNorm = 0.0;
+    final double? prevFx = _prevFilteredX;
     if (candidateHand != null) {
       final fx = _filterX.filter(candidateHand.dx, dtSec);
       final fy = _filterY.filter(candidateHand.dy, dtSec);
       filteredPalm = Offset(fx, fy);
-      if (_prevFilteredX != null) {
+      if (_prevFilteredX != null && _prevFilteredY != null) {
         vxNorm = (fx - _prevFilteredX!) / (torsoScale * dtSec);
+        vyNorm = (fy - _prevFilteredY!) / (torsoScale * dtSec);
+      }
+      if (_prevRawX != null) {
+        rawVxNorm = (candidateHand.dx - _prevRawX!) / (torsoScale * dtSec);
       }
       _prevFilteredX = fx;
+      _prevFilteredY = fy;
+      _prevRawX = candidateHand.dx;
     } else {
       _filterX.reset();
       _filterY.reset();
       _prevFilteredX = null;
+      _prevFilteredY = null;
+      _prevRawX = null;
+      _prevVxNorm = 0.0;
+      _fastSlideFrames = 0;
     }
 
     final inActiveZone = filteredPalm != null &&
@@ -258,6 +293,7 @@ class ClutchSwipeRecognizer {
         estimatedDistanceMeters: estMeters,
         fps: fps,
         usingGpu: usingGpu,
+        frameAspectRatio: frameAspectRatio,
         activeZoneTopNorm: activeTop,
         activeZoneBottomNorm: activeBottom,
         palmPositionNorm: filteredPalm,
@@ -275,17 +311,21 @@ class ClutchSwipeRecognizer {
     // Cooldown state: ignore return stroke in opposite direction
     if (_state == ClutchTrackingPhase.cooldown) {
       final cooldownExpired = nowMs >= _cooldownUntilMs;
-      final returnStrokeSettled = vxNorm.abs() < 0.55 ||
+      final returnStrokeSettled = vxNorm.abs() < 0.38 ||
           (_lastSwipeSign != 0 && vxNorm.sign == _lastSwipeSign.toDouble());
       if (cooldownExpired && returnStrokeSettled) {
         _state = ClutchTrackingPhase.personIdle;
         _armAccumMs = 0.0;
+        _fastSlideFrames = 0;
+        _prevVxNorm = vxNorm;
       } else {
+        _prevVxNorm = vxNorm;
         return HandTrackingFrame(
           phase: ClutchTrackingPhase.cooldown,
           estimatedDistanceMeters: estMeters,
           fps: fps,
           usingGpu: usingGpu,
+          frameAspectRatio: frameAspectRatio,
           activeZoneTopNorm: activeTop,
           activeZoneBottomNorm: activeBottom,
           palmPositionNorm: filteredPalm,
@@ -301,7 +341,43 @@ class ClutchSwipeRecognizer {
       }
     }
 
-    String? triggeredGesture;
+    HandTrackingFrame triggerSwipe(double swipeDispNorm) {
+      final movedLeftInMirror = swipeDispNorm < 0;
+      final isNext = invertSwipe ? !movedLeftInMirror : movedLeftInMirror;
+      final trig = isNext ? 'next' : 'prev';
+      _lastSwipeSign = swipeDispNorm < 0 ? -1 : 1;
+      _flashPhase = isNext
+          ? ClutchTrackingPhase.swipeNext
+          : ClutchTrackingPhase.swipePrev;
+      _flashUntilMs = nowMs + _flashHoldMs;
+      _cooldownUntilMs = nowMs + _cooldownMs;
+      _state = ClutchTrackingPhase.cooldown;
+      _armAccumMs = 0.0;
+      _fastSlideFrames = 0;
+      _prevVxNorm = vxNorm;
+      return HandTrackingFrame(
+        phase: _flashPhase,
+        armProgress: 1.0,
+        swipeDisplacementNorm: swipeDispNorm.clamp(-1.0, 1.0),
+        estimatedDistanceMeters: estMeters,
+        fps: fps,
+        usingGpu: usingGpu,
+        frameAspectRatio: frameAspectRatio,
+        activeZoneTopNorm: activeTop,
+        activeZoneBottomNorm: activeBottom,
+        palmPositionNorm: filteredPalm,
+        leftShoulderNorm: lSh,
+        rightShoulderNorm: rSh,
+        leftElbowNorm: lEl,
+        rightElbowNorm: rEl,
+        leftWristNorm: lWr,
+        rightWristNorm: rWr,
+        handLandmarksNorm: landmarks,
+        extendedFingers: extendedFingers,
+        triggeredGesture: trig,
+      );
+    }
+
     double dispNorm = 0.0;
 
     if (_state == ClutchTrackingPhase.armed && filteredPalm != null) {
@@ -329,43 +405,33 @@ class ClutchSwipeRecognizer {
 
         if (dispNorm.abs() >= dispThresh &&
             vxNorm.abs() >= velThresh &&
+            rawVxNorm.abs() >= 0.40 &&
+            rawVxNorm.sign == dispNorm.sign &&
+            vxNorm.abs() >= vyNorm.abs() * 1.15 &&
             dispNorm.sign == vxNorm.sign) {
-          final movedLeftInMirror = dispNorm < 0;
-          final isNext = invertSwipe ? !movedLeftInMirror : movedLeftInMirror;
-          triggeredGesture = isNext ? 'next' : 'prev';
-          _lastSwipeSign = dispNorm < 0 ? -1 : 1;
-          _flashPhase = isNext
-              ? ClutchTrackingPhase.swipeNext
-              : ClutchTrackingPhase.swipePrev;
-          _flashUntilMs = nowMs + _flashHoldMs;
-          _cooldownUntilMs = nowMs + _cooldownMs;
-          _state = ClutchTrackingPhase.cooldown;
-          _armAccumMs = 0.0;
-
-          return HandTrackingFrame(
-            phase: _flashPhase,
-            armProgress: 1.0,
-            swipeDisplacementNorm: dispNorm.clamp(-1.0, 1.0),
-            estimatedDistanceMeters: estMeters,
-            fps: fps,
-            usingGpu: usingGpu,
-            activeZoneTopNorm: activeTop,
-            activeZoneBottomNorm: activeBottom,
-            palmPositionNorm: filteredPalm,
-            leftShoulderNorm: lSh,
-            rightShoulderNorm: rSh,
-            leftElbowNorm: lEl,
-            rightElbowNorm: rEl,
-            leftWristNorm: lWr,
-            rightWristNorm: rWr,
-            handLandmarksNorm: landmarks,
-            extendedFingers: extendedFingers,
-            triggeredGesture: triggeredGesture,
-          );
+          return triggerSwipe(dispNorm);
         }
       }
     } else {
       // Idle / Arming transitions
+      final safeSens = sensitivity.clamp(0.7, 1.4);
+      final isHorizontalFast = inActiveZone &&
+          vxNorm.abs() >= 1.35 / safeSens &&
+          rawVxNorm.abs() >= 0.65 / safeSens &&
+          rawVxNorm.sign == vxNorm.sign &&
+          vxNorm.abs() >= vyNorm.abs() * 1.15;
+
+      if (isHorizontalFast) {
+        if (_fastSlideFrames > 0 && _prevVxNorm.sign == vxNorm.sign) {
+          _fastSlideFrames++;
+        } else {
+          _fastSlideFrames = 1;
+          _fastSlideStartX = prevFx ?? filteredPalm.dx;
+        }
+      } else {
+        _fastSlideFrames = 0;
+      }
+
       if (inActiveZone && isOpenPalm && vxNorm.abs() < 1.80) {
         _armAccumMs += dtSec * 1000.0;
         if (_armAccumMs >= _armDurationMs) {
@@ -375,14 +441,21 @@ class ClutchSwipeRecognizer {
         } else {
           _state = ClutchTrackingPhase.arming;
         }
-      } else if (inActiveZone && vxNorm.abs() >= 1.35 / sensitivity.clamp(0.7, 1.4)) {
-        // Fast deliberate horizontal hand slide across the active zone even without holding still first
-        if (_state != ClutchTrackingPhase.arming) {
-          _anchorX = filteredPalm.dx;
-        }
+      } else if (_fastSlideFrames >= 2 && filteredPalm != null) {
+        // Require 2+ monotonic horizontal frames before fast-arming so a 1-frame
+        // wind-up or hand placement does not fire in the wrong direction.
+        _anchorX = _fastSlideStartX;
         _armAccumMs = _armDurationMs.toDouble();
         _state = ClutchTrackingPhase.armed;
         _armedSinceMs = nowMs;
+        dispNorm = (filteredPalm.dx - _anchorX) / torsoScale;
+        final dispThresh = 0.28 / safeSens;
+        if (dispNorm.abs() >= dispThresh &&
+            dispNorm.sign == vxNorm.sign &&
+            rawVxNorm.abs() >= 0.40 &&
+            rawVxNorm.sign == dispNorm.sign) {
+          return triggerSwipe(dispNorm);
+        }
       } else {
         _armAccumMs = max(0.0, _armAccumMs - dtSec * 1600.0);
         _state = _armAccumMs > 20.0
@@ -390,6 +463,7 @@ class ClutchSwipeRecognizer {
             : ClutchTrackingPhase.personIdle;
       }
     }
+    _prevVxNorm = vxNorm;
 
     final armProgress = _state == ClutchTrackingPhase.armed
         ? 1.0
@@ -402,6 +476,7 @@ class ClutchSwipeRecognizer {
       estimatedDistanceMeters: estMeters,
       fps: fps,
       usingGpu: usingGpu,
+      frameAspectRatio: frameAspectRatio,
       activeZoneTopNorm: activeTop,
       activeZoneBottomNorm: activeBottom,
       palmPositionNorm: filteredPalm,

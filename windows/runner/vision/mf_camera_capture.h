@@ -57,6 +57,7 @@ class MfCameraCapture {
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
   int startup_state_{0};  // 0 = pending, 1 = ok, -1 = failed
+  std::string startup_stage_;
   std::string startup_error_;
   FrameCallback on_frame_;
   std::thread worker_;

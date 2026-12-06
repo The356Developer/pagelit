@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:xml/xml.dart';
 
 import 'encoding_utils.dart';
+import 'presentation_geometry.dart';
 
 /// Single formatted text run within a slide paragraph.
 class SlideTextSpan {
@@ -37,6 +39,9 @@ class SlideParagraph {
     this.bulletChar,
     this.spaceBefore = 0.0,
     this.spaceAfter = 0.0,
+    this.marginLeft = 0.0,
+    this.firstLineIndent = 0.0,
+    this.lineSpacing,
   });
 
   final List<SlideTextSpan> spans;
@@ -45,6 +50,9 @@ class SlideParagraph {
   final String? bulletChar;
   final double spaceBefore;
   final double spaceAfter;
+  final double marginLeft;
+  final double firstLineIndent;
+  final double? lineSpacing;
 
   String get plainText => spans.map((s) => s.text).join();
 }
@@ -57,6 +65,8 @@ abstract class SlideElement {
     required this.width,
     required this.height,
     this.rotation = 0.0,
+    this.flipH = false,
+    this.flipV = false,
     this.shapeId,
     this.groupShapeId,
     this.isBackgroundDecor = false,
@@ -70,6 +80,8 @@ abstract class SlideElement {
 
   /// Rotation in degrees clockwise.
   final double rotation;
+  final bool flipH;
+  final bool flipV;
 
   /// OOXML `<p:cNvPr id="..."/>` identifier for animation targeting.
   final String? shapeId;
@@ -89,14 +101,24 @@ class SlideShapeElement extends SlideElement {
     required super.width,
     required super.height,
     super.rotation = 0.0,
+    super.flipH = false,
+    super.flipV = false,
     super.shapeId,
     super.groupShapeId,
     super.isBackgroundDecor = false,
     this.fillColor,
+    this.fillGradient,
     this.borderColor,
     this.borderWidth = 0.0,
     this.borderRadius = 0.0,
+    this.cornerRadiusRatio = 0.0,
     this.isCircle = false,
+    this.presetGeometry,
+    this.adjustValues = const {},
+    this.customPaths,
+    this.headEnd,
+    this.tailEnd,
+    this.backgroundImageBytes,
     this.paragraphs = const [],
     this.verticalAlignment = Alignment.topLeft,
     this.isPlaceholder = false,
@@ -106,10 +128,18 @@ class SlideShapeElement extends SlideElement {
   });
 
   final Color? fillColor;
+  final Gradient? fillGradient;
   final Color? borderColor;
   final double borderWidth;
   final double borderRadius;
+  final double cornerRadiusRatio;
   final bool isCircle;
+  final String? presetGeometry;
+  final Map<String, double> adjustValues;
+  final List<SlideCustomPath>? customPaths;
+  final SlideLineEnd? headEnd;
+  final SlideLineEnd? tailEnd;
+  final Uint8List? backgroundImageBytes;
   final List<SlideParagraph> paragraphs;
   final Alignment verticalAlignment;
   final bool isPlaceholder;
@@ -128,15 +158,39 @@ class SlidePictureElement extends SlideElement {
     required super.width,
     required super.height,
     super.rotation = 0.0,
+    super.flipH = false,
+    super.flipV = false,
     super.shapeId,
     super.groupShapeId,
     super.isBackgroundDecor = false,
     required this.imageBytes,
     this.borderRadius = 0.0,
+    this.cornerRadiusRatio = 0.0,
+    this.cropLeft = 0.0,
+    this.cropTop = 0.0,
+    this.cropRight = 0.0,
+    this.cropBottom = 0.0,
+    this.opacity = 1.0,
+    this.presetGeometry,
+    this.adjustValues = const {},
+    this.customPaths,
+    this.borderColor,
+    this.borderWidth = 0.0,
   });
 
   final Uint8List imageBytes;
   final double borderRadius;
+  final double cornerRadiusRatio;
+  final double cropLeft;
+  final double cropTop;
+  final double cropRight;
+  final double cropBottom;
+  final double opacity;
+  final String? presetGeometry;
+  final Map<String, double> adjustValues;
+  final List<SlideCustomPath>? customPaths;
+  final Color? borderColor;
+  final double borderWidth;
 }
 
 /// Cell in a presentation table.
@@ -263,7 +317,13 @@ class PresentationSlide {
     this.elements = const [],
     this.speakerNotes = const [],
     this.backgroundColor,
+    this.backgroundGradient,
     this.backgroundImage,
+    this.backgroundCropLeft = 0.0,
+    this.backgroundCropTop = 0.0,
+    this.backgroundCropRight = 0.0,
+    this.backgroundCropBottom = 0.0,
+    this.backgroundImageOpacity = 1.0,
     this.transitionType = SlideTransitionType.fade,
     this.transitionDurationMs = 400,
     this.animations = const [],
@@ -276,7 +336,13 @@ class PresentationSlide {
   final List<SlideElement> elements;
   final List<SlideParagraph> speakerNotes;
   final Color? backgroundColor;
+  final Gradient? backgroundGradient;
   final Uint8List? backgroundImage;
+  final double backgroundCropLeft;
+  final double backgroundCropTop;
+  final double backgroundCropRight;
+  final double backgroundCropBottom;
+  final double backgroundImageOpacity;
   final SlideTransitionType transitionType;
   final int transitionDurationMs;
   final List<SlideAnimationStep> animations;
@@ -318,6 +384,10 @@ class PresentationDeck {
   /// Aspect ratio of the presentation (e.g. 16:9 = ~1.778, 4:3 = ~1.333).
   double get aspectRatio =>
       slideHeightEmu > 0 ? (slideWidthEmu / slideHeightEmu) : (16 / 9);
+
+  /// Logical canvas width in OOXML points (1 pt = 12700 EMU).
+  double get logicalWidthPt =>
+      slideWidthEmu > 0 ? (slideWidthEmu / 12700.0) : 960.0;
 }
 
 /// Coordinate transformation context for nested group shapes (`p:grpSp`).
@@ -363,13 +433,123 @@ class _TransformContext {
   }
 }
 
+class _TextLevelStyle {
+  const _TextLevelStyle({
+    this.fontSize,
+    this.fontColor,
+    this.bold,
+    this.italic,
+    this.fontFamily,
+    this.alignment,
+    this.marginLeft,
+    this.firstLineIndent,
+    this.spaceBefore,
+    this.spaceAfter,
+    this.lineSpacing,
+  });
+
+  final double? fontSize;
+  final Color? fontColor;
+  final bool? bold;
+  final bool? italic;
+  final String? fontFamily;
+  final TextAlign? alignment;
+  final double? marginLeft;
+  final double? firstLineIndent;
+  final double? spaceBefore;
+  final double? spaceAfter;
+  final double? lineSpacing;
+
+  _TextLevelStyle merge(_TextLevelStyle? override) {
+    if (override == null) return this;
+    return _TextLevelStyle(
+      fontSize: override.fontSize ?? fontSize,
+      fontColor: override.fontColor ?? fontColor,
+      bold: override.bold ?? bold,
+      italic: override.italic ?? italic,
+      fontFamily: override.fontFamily ?? fontFamily,
+      alignment: override.alignment ?? alignment,
+      marginLeft: override.marginLeft ?? marginLeft,
+      firstLineIndent: override.firstLineIndent ?? firstLineIndent,
+      spaceBefore: override.spaceBefore ?? spaceBefore,
+      spaceAfter: override.spaceAfter ?? spaceAfter,
+      lineSpacing: override.lineSpacing ?? lineSpacing,
+    );
+  }
+}
+
+class _ParsedFill {
+  const _ParsedFill({
+    this.explicitNoFill = false,
+    this.color,
+    this.gradient,
+  });
+
+  final bool explicitNoFill;
+  final Color? color;
+  final Gradient? gradient;
+}
+
+class _ParsedTransform {
+  const _ParsedTransform({
+    required this.rect,
+    required this.rotation,
+    required this.flipH,
+    required this.flipV,
+    required this.rawWidthEmu,
+    required this.rawHeightEmu,
+  });
+
+  final Rect rect;
+  final double rotation;
+  final bool flipH;
+  final bool flipV;
+  final int rawWidthEmu;
+  final int rawHeightEmu;
+}
+
+class _BackgroundData {
+  const _BackgroundData({
+    this.color,
+    this.gradient,
+    this.image,
+    this.cropLeft = 0.0,
+    this.cropTop = 0.0,
+    this.cropRight = 0.0,
+    this.cropBottom = 0.0,
+    this.imageOpacity = 1.0,
+  });
+
+  final Color? color;
+  final Gradient? gradient;
+  final Uint8List? image;
+  final double cropLeft;
+  final double cropTop;
+  final double cropRight;
+  final double cropBottom;
+  final double imageOpacity;
+}
+
 class _PlaceholderTemplate {
   const _PlaceholderTemplate({
     this.rect,
     this.rotation = 0.0,
+    this.flipH = false,
+    this.flipV = false,
     this.fillColor,
+    this.fillGradient,
+    this.explicitNoFill = false,
     this.borderColor,
     this.borderWidth = 0.0,
+    this.presetGeometry,
+    this.adjustValues = const {},
+    this.customPaths,
+    this.cornerRadiusRatio = 0.0,
+    this.isCircle = false,
+    this.verticalAlignment,
+    this.padding,
+    this.wrapText,
+    this.levelStyles = const {},
     this.defaultFontSize,
     this.defaultFontColor,
     this.defaultBold,
@@ -377,9 +557,22 @@ class _PlaceholderTemplate {
 
   final Rect? rect;
   final double rotation;
+  final bool flipH;
+  final bool flipV;
   final Color? fillColor;
+  final Gradient? fillGradient;
+  final bool explicitNoFill;
   final Color? borderColor;
   final double borderWidth;
+  final String? presetGeometry;
+  final Map<String, double> adjustValues;
+  final List<SlideCustomPath>? customPaths;
+  final double cornerRadiusRatio;
+  final bool isCircle;
+  final Alignment? verticalAlignment;
+  final EdgeInsets? padding;
+  final bool? wrapText;
+  final Map<int, _TextLevelStyle> levelStyles;
   final double? defaultFontSize;
   final Color? defaultFontColor;
   final bool? defaultBold;
@@ -388,14 +581,34 @@ class _PlaceholderTemplate {
 class _LayoutTemplate {
   const _LayoutTemplate({
     this.backgroundColor,
+    this.backgroundGradient,
     this.backgroundImage,
+    this.backgroundCropLeft = 0.0,
+    this.backgroundCropTop = 0.0,
+    this.backgroundCropRight = 0.0,
+    this.backgroundCropBottom = 0.0,
+    this.backgroundImageOpacity = 1.0,
+    this.colorMap = const {},
+    this.titleStyles = const {},
+    this.bodyStyles = const {},
+    this.otherStyles = const {},
     this.byTypeAndIdx = const {},
     this.byType = const {},
     this.decorativeElements = const [],
   });
 
   final Color? backgroundColor;
+  final Gradient? backgroundGradient;
   final Uint8List? backgroundImage;
+  final double backgroundCropLeft;
+  final double backgroundCropTop;
+  final double backgroundCropRight;
+  final double backgroundCropBottom;
+  final double backgroundImageOpacity;
+  final Map<String, String> colorMap;
+  final Map<int, _TextLevelStyle> titleStyles;
+  final Map<int, _TextLevelStyle> bodyStyles;
+  final Map<int, _TextLevelStyle> otherStyles;
   final Map<String, _PlaceholderTemplate> byTypeAndIdx;
   final Map<String, _PlaceholderTemplate> byType;
   final List<SlideElement> decorativeElements;
@@ -414,6 +627,14 @@ class _LayoutTemplate {
       if (type == 'body') return byType['obj'];
     }
     return null;
+  }
+
+  Map<int, _TextLevelStyle> masterStylesFor(String? phType) {
+    if (phType == 'title' || phType == 'ctrTitle') return titleStyles;
+    if (phType == 'body' || phType == 'obj' || phType == 'subTitle') {
+      return bodyStyles;
+    }
+    return otherStyles;
   }
 }
 
@@ -469,7 +690,7 @@ class PresentationParser {
       }
     }
 
-    // 2. Read Theme colors from ppt/theme/theme1.xml
+    // 2. Read Theme colors and fonts from ppt/theme/theme1.xml
     final themeColors = <String, Color>{
       'dk1': const Color(0xFF000000),
       'lt1': const Color(0xFFFFFFFF),
@@ -484,6 +705,7 @@ class PresentationParser {
       'hlink': const Color(0xFF0000FF),
       'folHlink': const Color(0xFF800080),
     };
+    final themeFonts = <String, String>{};
 
     final themeFile = archive.findFile('ppt/theme/theme1.xml') ??
         archive.files.where((f) => f.name.startsWith('ppt/theme/theme') && f.name.endsWith('.xml')).firstOrNull;
@@ -500,6 +722,21 @@ class PresentationParser {
             if (color != null) {
               themeColors[key] = color;
             }
+          }
+        }
+
+        final fontScheme = doc.findAllElements('a:fontScheme').firstOrNull ??
+            doc.findAllElements('fontScheme').firstOrNull;
+        if (fontScheme != null) {
+          final major = _directChild(fontScheme, 'majorFont');
+          final minor = _directChild(fontScheme, 'minorFont');
+          final majorLatin = major != null ? _directChild(major, 'latin')?.getAttribute('typeface') : null;
+          final minorLatin = minor != null ? _directChild(minor, 'latin')?.getAttribute('typeface') : null;
+          if (majorLatin != null && majorLatin.isNotEmpty) {
+            themeFonts['major'] = majorLatin;
+          }
+          if (minorLatin != null && minorLatin.isNotEmpty) {
+            themeFonts['minor'] = minorLatin;
           }
         }
       } catch (_) {}
@@ -591,6 +828,7 @@ class PresentationParser {
               layoutPath: layoutPath,
               archive: archive,
               themeColors: themeColors,
+              themeFonts: themeFonts,
               slideWidthEmu: slideWidthEmu,
               slideHeightEmu: slideHeightEmu,
               mediaCache: mediaCache,
@@ -605,17 +843,43 @@ class PresentationParser {
       final sldRoot = slideDoc.findAllElements('p:sld').firstOrNull ??
           slideDoc.findAllElements('sld').firstOrNull;
       final showMasterShapes = sldRoot?.getAttribute('showMasterSp') != '0';
+      final effectiveColorMap = _parseColorMapOverride(
+        slideDoc,
+        fallback: layoutTemplate?.colorMap ?? const {},
+      );
+      final effectiveTheme = _applyColorMap(themeColors, effectiveColorMap);
 
       // Slide background (slide -> layout -> master)
-      final (slideBgColor, slideBgImage) = _parseBackground(
+      final slideBg = _parseBackground(
         doc: slideDoc,
         archive: archive,
         mediaMap: mediaMap,
         mediaCache: mediaCache,
-        themeColors: themeColors,
+        themeColors: effectiveTheme,
       );
-      final Color? slideBackgroundColor = slideBgColor ?? layoutTemplate?.backgroundColor;
-      final Uint8List? slideBackgroundImage = slideBgImage ?? layoutTemplate?.backgroundImage;
+      final bool slideHasExplicitBg =
+          slideBg.color != null || slideBg.gradient != null || slideBg.image != null;
+      final Color? slideBackgroundColor =
+          slideHasExplicitBg ? slideBg.color : layoutTemplate?.backgroundColor;
+      final Gradient? slideBackgroundGradient =
+          slideHasExplicitBg ? slideBg.gradient : layoutTemplate?.backgroundGradient;
+      final Uint8List? slideBackgroundImage =
+          slideBg.image ?? layoutTemplate?.backgroundImage;
+      final double bgCropLeft = slideBg.image != null
+          ? slideBg.cropLeft
+          : (layoutTemplate?.backgroundCropLeft ?? 0.0);
+      final double bgCropTop = slideBg.image != null
+          ? slideBg.cropTop
+          : (layoutTemplate?.backgroundCropTop ?? 0.0);
+      final double bgCropRight = slideBg.image != null
+          ? slideBg.cropRight
+          : (layoutTemplate?.backgroundCropRight ?? 0.0);
+      final double bgCropBottom = slideBg.image != null
+          ? slideBg.cropBottom
+          : (layoutTemplate?.backgroundCropBottom ?? 0.0);
+      final double bgOpacity = slideBg.image != null
+          ? slideBg.imageOpacity
+          : (layoutTemplate?.backgroundImageOpacity ?? 1.0);
 
       final visualElements = <SlideElement>[
         if (showMasterShapes && layoutTemplate != null)
@@ -633,7 +897,8 @@ class PresentationParser {
           archive: archive,
           mediaMap: mediaMap,
           mediaCache: mediaCache,
-          themeColors: themeColors,
+          themeColors: effectiveTheme,
+          themeFonts: themeFonts,
           slideWidthEmu: slideWidthEmu,
           slideHeightEmu: slideHeightEmu,
           elementsOut: visualElements,
@@ -676,7 +941,7 @@ class PresentationParser {
           ? _parseNotesSlide(
               archive: archive,
               notesPath: notesPath,
-              themeColors: themeColors,
+              themeColors: effectiveTheme,
             )
           : const <SlideParagraph>[];
 
@@ -693,7 +958,13 @@ class PresentationParser {
           elements: visualElements,
           speakerNotes: speakerNotes,
           backgroundColor: slideBackgroundColor,
+          backgroundGradient: slideBackgroundGradient,
           backgroundImage: slideBackgroundImage,
+          backgroundCropLeft: bgCropLeft,
+          backgroundCropTop: bgCropTop,
+          backgroundCropRight: bgCropRight,
+          backgroundCropBottom: bgCropBottom,
+          backgroundImageOpacity: bgOpacity,
           transitionType: transitionType,
           transitionDurationMs: transitionDurationMs,
           animations: animations,
@@ -758,36 +1029,63 @@ class PresentationParser {
     return bytes;
   }
 
-  static (Color?, Uint8List?) _parseBackground({
+  static _BackgroundData _parseBackground({
     required XmlDocument doc,
     required Archive archive,
     required Map<String, String> mediaMap,
     required Map<String, Uint8List> mediaCache,
     required Map<String, Color> themeColors,
   }) {
-    Color? bgColor;
-    Uint8List? bgImage;
     final bgElem =
         doc.findAllElements('p:bg').firstOrNull ?? doc.findAllElements('bg').firstOrNull;
-    if (bgElem != null) {
-      bgColor = _parseColorFromParent(bgElem, themeColors);
-      if (bgColor == null) {
-        final bgRef = bgElem.findAllElements('p:bgRef').firstOrNull ??
-            bgElem.findAllElements('bgRef').firstOrNull;
-        if (bgRef != null) {
-          bgColor = _parseRawColor(bgRef, themeColors);
+    if (bgElem == null) return const _BackgroundData();
+
+    Color? bgColor;
+    Gradient? bgGradient;
+    Uint8List? bgImage;
+    double cropL = 0.0, cropT = 0.0, cropR = 0.0, cropB = 0.0;
+    double imgOpacity = 1.0;
+
+    final bgPr = _directChild(bgElem, 'bgPr');
+    if (bgPr != null) {
+      final fill = _parseFill(bgPr, themeColors);
+      bgColor = fill.color;
+      bgGradient = fill.gradient;
+      final blipFill = _directChild(bgPr, 'blipFill');
+      if (blipFill != null) {
+        final blip = _directChild(blipFill, 'blip');
+        if (blip != null) {
+          final rEmbed = blip.getAttribute('r:embed');
+          if (rEmbed != null && mediaMap.containsKey(rEmbed)) {
+            bgImage = _loadMediaBytes(archive, mediaMap[rEmbed]!, mediaCache);
+          }
+          imgOpacity = _parseBlipOpacity(blip);
         }
-      }
-      final blip = bgElem.findAllElements('a:blip').firstOrNull ??
-          bgElem.findAllElements('blip').firstOrNull;
-      if (blip != null) {
-        final rEmbed = blip.getAttribute('r:embed');
-        if (rEmbed != null && mediaMap.containsKey(rEmbed)) {
-          bgImage = _loadMediaBytes(archive, mediaMap[rEmbed]!, mediaCache);
-        }
+        final crop = _parseSrcRect(blipFill);
+        cropL = crop.$1;
+        cropT = crop.$2;
+        cropR = crop.$3;
+        cropB = crop.$4;
       }
     }
-    return (bgColor, bgImage);
+
+    if (bgColor == null && bgGradient == null) {
+      final bgRef = _directChild(bgElem, 'bgRef');
+      if (bgRef != null && bgRef.getAttribute('idx') != '0') {
+        bgColor = _parseRawColor(bgRef, themeColors);
+      }
+    }
+
+    return _BackgroundData(
+      color: bgColor,
+      gradient: bgGradient,
+      image: bgImage,
+      cropLeft: cropL,
+      cropTop: cropT,
+      cropRight: cropR,
+      cropBottom: cropB,
+      imageOpacity: imgOpacity,
+    );
   }
 
   static Map<String, String> _readRelsMediaAndMaster(
@@ -822,6 +1120,7 @@ class PresentationParser {
     required String layoutPath,
     required Archive archive,
     required Map<String, Color> themeColors,
+    required Map<String, String> themeFonts,
     required int slideWidthEmu,
     required int slideHeightEmu,
     required Map<String, Uint8List> mediaCache,
@@ -862,6 +1161,7 @@ class PresentationParser {
               mediaMap: masterMediaMap,
               mediaCache: mediaCache,
               themeColors: themeColors,
+              themeFonts: themeFonts,
               slideWidthEmu: slideWidthEmu,
               slideHeightEmu: slideHeightEmu,
             );
@@ -881,6 +1181,7 @@ class PresentationParser {
         mediaMap: layoutMediaMap,
         mediaCache: mediaCache,
         themeColors: themeColors,
+        themeFonts: themeFonts,
         slideWidthEmu: slideWidthEmu,
         slideHeightEmu: slideHeightEmu,
         parent: masterTemplate,
@@ -898,16 +1199,45 @@ class PresentationParser {
     required Map<String, String> mediaMap,
     required Map<String, Uint8List> mediaCache,
     required Map<String, Color> themeColors,
+    required Map<String, String> themeFonts,
     required int slideWidthEmu,
     required int slideHeightEmu,
     _LayoutTemplate? parent,
   }) {
-    final (bgColor, bgImage) = _parseBackground(
+    final colorMap = _parseColorMapOverride(
+      doc,
+      fallback: parent?.colorMap ?? _parseMasterColorMap(doc),
+    );
+    final effectiveTheme = _applyColorMap(themeColors, colorMap);
+
+    // Parse slideMaster <p:txStyles> if present
+    var titleStyles = parent?.titleStyles ?? const <int, _TextLevelStyle>{};
+    var bodyStyles = parent?.bodyStyles ?? const <int, _TextLevelStyle>{};
+    var otherStyles = parent?.otherStyles ?? const <int, _TextLevelStyle>{};
+
+    final txStyles = doc.findAllElements('p:txStyles').firstOrNull ??
+        doc.findAllElements('txStyles').firstOrNull;
+    if (txStyles != null) {
+      final titleElem = _directChild(txStyles, 'titleStyle');
+      if (titleElem != null) {
+        titleStyles = _parseListStyle(titleElem, effectiveTheme, themeFonts);
+      }
+      final bodyElem = _directChild(txStyles, 'bodyStyle');
+      if (bodyElem != null) {
+        bodyStyles = _parseListStyle(bodyElem, effectiveTheme, themeFonts);
+      }
+      final otherElem = _directChild(txStyles, 'otherStyle');
+      if (otherElem != null) {
+        otherStyles = _parseListStyle(otherElem, effectiveTheme, themeFonts);
+      }
+    }
+
+    final bg = _parseBackground(
       doc: doc,
       archive: archive,
       mediaMap: mediaMap,
       mediaCache: mediaCache,
-      themeColors: themeColors,
+      themeColors: effectiveTheme,
     );
 
     final byTypeAndIdx = <String, _PlaceholderTemplate>{
@@ -925,56 +1255,162 @@ class PresentationParser {
       final phType = ph.getAttribute('type') ?? 'body';
       final phIdx = ph.getAttribute('idx');
 
-      final spPr = sp.findAllElements('p:spPr').firstOrNull ??
-          sp.findAllElements('spPr').firstOrNull;
+      final spPr = _directChild(sp, 'spPr');
       final xfrm = _parseTransform(
         spPr: spPr,
         slideWidthEmu: slideWidthEmu,
         slideHeightEmu: slideHeightEmu,
       );
 
-      Color? fillColor;
+      _ParsedFill fill = const _ParsedFill();
       Color? borderColor;
       double borderWidth = 0.0;
+      String? presetGeometry;
+      Map<String, double> adjustValues = const {};
+      List<SlideCustomPath>? customPaths;
+      double cornerRadiusRatio = 0.0;
+      bool isCircle = false;
+
       if (spPr != null) {
-        fillColor = _parseColorFromParent(spPr, themeColors);
-        final ln = spPr.findAllElements('a:ln').firstOrNull ??
-            spPr.findAllElements('ln').firstOrNull;
+        fill = _parseFill(spPr, effectiveTheme);
+        final ln = _directChild(spPr, 'ln');
         if (ln != null) {
-          borderColor = _parseColorFromParent(ln, themeColors);
-          final wAttr = ln.getAttribute('w');
-          if (wAttr != null) {
-            final emuW = int.tryParse(wAttr) ?? 0;
-            borderWidth = (emuW / 12700.0).clamp(0.5, 12.0);
-          } else if (borderColor != null) {
-            borderWidth = 1.0;
+          final lnFill = _parseFill(ln, effectiveTheme);
+          if (!lnFill.explicitNoFill) {
+            borderColor = lnFill.color;
+            final wAttr = ln.getAttribute('w');
+            if (wAttr != null) {
+              final emuW = int.tryParse(wAttr) ?? 0;
+              borderWidth = (emuW / 12700.0).clamp(0.5, 12.0);
+            } else if (borderColor != null) {
+              borderWidth = 1.0;
+            }
+          }
+        }
+        final geom = _parsePresetGeometry(spPr);
+        presetGeometry = geom.$1;
+        adjustValues = geom.$2;
+        if (presetGeometry == 'roundRect') {
+          cornerRadiusRatio =
+              PresentationGeometry.roundRectCornerRatio(adjustValues);
+        } else if (presetGeometry == 'ellipse') {
+          isCircle = true;
+        }
+        customPaths = PresentationGeometry.parseCustomGeometry(
+          spPr,
+          fallbackWidthEmu: xfrm?.rawWidthEmu ?? 100000,
+          fallbackHeightEmu: xfrm?.rawHeightEmu ?? 100000,
+        );
+      }
+
+      // Check <p:style> fillRef/lnRef on template placeholder
+      final styleElem = _directChild(sp, 'style');
+      if (styleElem != null) {
+        if (!fill.explicitNoFill && fill.color == null && fill.gradient == null) {
+          final fillRef = _directChild(styleElem, 'fillRef');
+          if (fillRef != null && fillRef.getAttribute('idx') != '0') {
+            final c = _parseRawColor(fillRef, effectiveTheme);
+            if (c != null) fill = _ParsedFill(color: c);
+          }
+        }
+        if (borderColor == null) {
+          final ln = spPr != null ? _directChild(spPr, 'ln') : null;
+          final lnHasNoFill = ln != null && _directChild(ln, 'noFill') != null;
+          if (!lnHasNoFill) {
+            final lnRef = _directChild(styleElem, 'lnRef');
+            if (lnRef != null && lnRef.getAttribute('idx') != '0') {
+              borderColor = _parseRawColor(lnRef, effectiveTheme);
+              if (borderColor != null && borderWidth <= 0) {
+                borderWidth = 1.0;
+              }
+            }
           }
         }
       }
 
-      double? defaultFontSize;
-      Color? defaultFontColor;
-      bool? defaultBold;
-      final defRPr = sp.findAllElements('a:defRPr').firstOrNull ??
-          sp.findAllElements('defRPr').firstOrNull;
-      if (defRPr != null) {
-        final sz = defRPr.getAttribute('sz');
-        if (sz != null) {
-          final szInt = int.tryParse(sz);
-          if (szInt != null && szInt > 0) defaultFontSize = szInt / 100.0;
+      final txBody = _directChild(sp, 'txBody');
+      Alignment? verticalAlignment;
+      EdgeInsets? bodyPadding;
+      bool? wrapText;
+      Map<int, _TextLevelStyle> levelStyles = const {};
+      if (txBody != null) {
+        final bodyPr = _directChild(txBody, 'bodyPr');
+        if (bodyPr != null) {
+          final anchor = bodyPr.getAttribute('anchor');
+          if (anchor == 'ctr') {
+            verticalAlignment = Alignment.centerLeft;
+          } else if (anchor == 'b') {
+            verticalAlignment = Alignment.bottomLeft;
+          } else if (anchor == 't') {
+            verticalAlignment = Alignment.topLeft;
+          }
+          final wrapAttr = bodyPr.getAttribute('wrap');
+          if (wrapAttr == 'none') {
+            wrapText = false;
+          } else if (wrapAttr == 'square') {
+            wrapText = true;
+          }
+          if (bodyPr.getAttribute('lIns') != null ||
+              bodyPr.getAttribute('tIns') != null ||
+              bodyPr.getAttribute('rIns') != null ||
+              bodyPr.getAttribute('bIns') != null) {
+            bodyPadding = EdgeInsets.fromLTRB(
+              _parseInsetPt(bodyPr.getAttribute('lIns'), 7.2),
+              _parseInsetPt(bodyPr.getAttribute('tIns'), 3.6),
+              _parseInsetPt(bodyPr.getAttribute('rIns'), 7.2),
+              _parseInsetPt(bodyPr.getAttribute('bIns'), 3.6),
+            );
+          }
         }
-        final b = defRPr.getAttribute('b');
-        if (b != null) defaultBold = b == '1' || b == 'true';
-        defaultFontColor = _parseColorFromParent(defRPr, themeColors);
+        final lstStyle = _directChild(txBody, 'lstStyle');
+        if (lstStyle != null) {
+          levelStyles = _parseListStyle(lstStyle, effectiveTheme, themeFonts);
+        }
       }
 
       final inherited = parent?.lookup(phType, phIdx);
+      final mergedLevels = <int, _TextLevelStyle>{
+        ...?inherited?.levelStyles,
+      };
+      for (final entry in levelStyles.entries) {
+        mergedLevels[entry.key] =
+            mergedLevels[entry.key]?.merge(entry.value) ?? entry.value;
+      }
+
+      double? defaultFontSize = mergedLevels[0]?.fontSize;
+      Color? defaultFontColor = mergedLevels[0]?.fontColor;
+      bool? defaultBold = mergedLevels[0]?.bold;
+      if (defaultFontSize == null || defaultFontColor == null || defaultBold == null) {
+        final defRPr = sp.findAllElements('a:defRPr').firstOrNull ??
+            sp.findAllElements('defRPr').firstOrNull;
+        if (defRPr != null) {
+          final parsed = _parseRPrStyle(defRPr, effectiveTheme, themeFonts);
+          defaultFontSize ??= parsed.fontSize;
+          defaultFontColor ??= parsed.fontColor;
+          defaultBold ??= parsed.bold;
+        }
+      }
+
+      final bool noFill = fill.explicitNoFill;
       final tpl = _PlaceholderTemplate(
-        rect: xfrm?.$1 ?? inherited?.rect,
-        rotation: xfrm?.$2 ?? inherited?.rotation ?? 0.0,
-        fillColor: fillColor ?? inherited?.fillColor,
+        rect: xfrm?.rect ?? inherited?.rect,
+        rotation: xfrm?.rotation ?? inherited?.rotation ?? 0.0,
+        flipH: xfrm?.flipH ?? inherited?.flipH ?? false,
+        flipV: xfrm?.flipV ?? inherited?.flipV ?? false,
+        explicitNoFill: noFill,
+        fillColor: noFill ? null : (fill.color ?? inherited?.fillColor),
+        fillGradient: noFill ? null : (fill.gradient ?? inherited?.fillGradient),
         borderColor: borderColor ?? inherited?.borderColor,
         borderWidth: borderWidth > 0 ? borderWidth : (inherited?.borderWidth ?? 0.0),
+        presetGeometry: presetGeometry ?? inherited?.presetGeometry,
+        adjustValues: adjustValues.isNotEmpty ? adjustValues : (inherited?.adjustValues ?? const {}),
+        customPaths: customPaths ?? inherited?.customPaths,
+        cornerRadiusRatio: cornerRadiusRatio > 0 ? cornerRadiusRatio : (inherited?.cornerRadiusRatio ?? 0.0),
+        isCircle: isCircle || (inherited?.isCircle ?? false),
+        verticalAlignment: verticalAlignment ?? inherited?.verticalAlignment,
+        padding: bodyPadding ?? inherited?.padding,
+        wrapText: wrapText ?? inherited?.wrapText,
+        levelStyles: mergedLevels,
         defaultFontSize: defaultFontSize ?? inherited?.defaultFontSize,
         defaultFontColor: defaultFontColor ?? inherited?.defaultFontColor,
         defaultBold: defaultBold ?? inherited?.defaultBold,
@@ -1000,7 +1436,8 @@ class PresentationParser {
         archive: archive,
         mediaMap: mediaMap,
         mediaCache: mediaCache,
-        themeColors: themeColors,
+        themeColors: effectiveTheme,
+        themeFonts: themeFonts,
         slideWidthEmu: slideWidthEmu,
         slideHeightEmu: slideHeightEmu,
         elementsOut: rawDecor,
@@ -1016,9 +1453,31 @@ class PresentationParser {
       ...rawDecor,
     ];
 
+    final bool hasOwnBg =
+        bg.color != null || bg.gradient != null || bg.image != null;
     return _LayoutTemplate(
-      backgroundColor: bgColor ?? parent?.backgroundColor,
-      backgroundImage: bgImage ?? parent?.backgroundImage,
+      backgroundColor: hasOwnBg ? bg.color : parent?.backgroundColor,
+      backgroundGradient: hasOwnBg ? bg.gradient : parent?.backgroundGradient,
+      backgroundImage: bg.image ?? parent?.backgroundImage,
+      backgroundCropLeft: bg.image != null
+          ? bg.cropLeft
+          : (parent?.backgroundCropLeft ?? 0.0),
+      backgroundCropTop: bg.image != null
+          ? bg.cropTop
+          : (parent?.backgroundCropTop ?? 0.0),
+      backgroundCropRight: bg.image != null
+          ? bg.cropRight
+          : (parent?.backgroundCropRight ?? 0.0),
+      backgroundCropBottom: bg.image != null
+          ? bg.cropBottom
+          : (parent?.backgroundCropBottom ?? 0.0),
+      backgroundImageOpacity: bg.image != null
+          ? bg.imageOpacity
+          : (parent?.backgroundImageOpacity ?? 1.0),
+      colorMap: colorMap,
+      titleStyles: titleStyles,
+      bodyStyles: bodyStyles,
+      otherStyles: otherStyles,
       byTypeAndIdx: byTypeAndIdx,
       byType: byType,
       decorativeElements: decorativeElements,
@@ -1170,6 +1629,7 @@ class PresentationParser {
     required Map<String, String> mediaMap,
     required Map<String, Uint8List> mediaCache,
     required Map<String, Color> themeColors,
+    required Map<String, String> themeFonts,
     required int slideWidthEmu,
     required int slideHeightEmu,
     required List<SlideElement> elementsOut,
@@ -1189,14 +1649,19 @@ class PresentationParser {
       if (name == 'pic') {
         // ------------------ PICTURE ------------------
         final shapeId = _extractShapeId(child, 'p:nvPicPr');
+        final spPr = _directChild(child, 'spPr');
         final xfrm = _parseTransform(
-          spPr: child.findAllElements('p:spPr').firstOrNull ?? child.findAllElements('spPr').firstOrNull,
+          spPr: spPr,
           slideWidthEmu: slideWidthEmu,
           slideHeightEmu: slideHeightEmu,
           transformContext: transformContext,
         );
 
-        final blip = child.findAllElements('a:blip').firstOrNull ?? child.findAllElements('blip').firstOrNull;
+        final blipFill = _directChild(child, 'blipFill');
+        final blip = blipFill != null
+            ? _directChild(blipFill, 'blip')
+            : (child.findAllElements('a:blip').firstOrNull ??
+                child.findAllElements('blip').firstOrNull);
         Uint8List? imgBytes;
         if (blip != null) {
           final rEmbed = blip.getAttribute('r:embed');
@@ -1209,9 +1674,49 @@ class PresentationParser {
         }
 
         if (imgBytes != null) {
-          final rect = xfrm?.$1 ??
+          final rect = xfrm?.rect ??
               _fallbackRectForIndex(autoFlowIndex++, isImage: true);
-          final rot = xfrm?.$2 ?? 0.0;
+          final rot = xfrm?.rotation ?? 0.0;
+          final crop = blipFill != null
+              ? _parseSrcRect(blipFill)
+              : (0.0, 0.0, 0.0, 0.0);
+          final opacity = blip != null ? _parseBlipOpacity(blip) : 1.0;
+
+          String? presetGeometry;
+          Map<String, double> adjustValues = const {};
+          List<SlideCustomPath>? customPaths;
+          double cornerRadiusRatio = 0.0;
+          Color? borderColor;
+          double borderWidth = 0.0;
+
+          if (spPr != null) {
+            final geom = _parsePresetGeometry(spPr);
+            presetGeometry = geom.$1;
+            adjustValues = geom.$2;
+            if (presetGeometry == 'roundRect') {
+              cornerRadiusRatio =
+                  PresentationGeometry.roundRectCornerRatio(adjustValues);
+            }
+            customPaths = PresentationGeometry.parseCustomGeometry(
+              spPr,
+              fallbackWidthEmu: xfrm?.rawWidthEmu ?? 100000,
+              fallbackHeightEmu: xfrm?.rawHeightEmu ?? 100000,
+            );
+            final ln = _directChild(spPr, 'ln');
+            if (ln != null) {
+              final lnFill = _parseFill(ln, themeColors);
+              if (!lnFill.explicitNoFill) {
+                borderColor = lnFill.color;
+                final wAttr = ln.getAttribute('w');
+                if (wAttr != null) {
+                  final emuW = int.tryParse(wAttr) ?? 0;
+                  borderWidth = (emuW / 12700.0).clamp(0.5, 12.0);
+                } else if (borderColor != null) {
+                  borderWidth = 1.0;
+                }
+              }
+            }
+          }
 
           elementsOut.add(
             SlidePictureElement(
@@ -1220,10 +1725,23 @@ class PresentationParser {
               width: rect.width,
               height: rect.height,
               rotation: rot,
+              flipH: xfrm?.flipH ?? false,
+              flipV: xfrm?.flipV ?? false,
               shapeId: forceBackgroundDecor ? null : shapeId,
               groupShapeId: forceBackgroundDecor ? null : groupShapeId,
               isBackgroundDecor: forceBackgroundDecor,
               imageBytes: imgBytes,
+              cornerRadiusRatio: cornerRadiusRatio,
+              cropLeft: crop.$1,
+              cropTop: crop.$2,
+              cropRight: crop.$3,
+              cropBottom: crop.$4,
+              opacity: opacity,
+              presetGeometry: presetGeometry,
+              adjustValues: adjustValues,
+              customPaths: customPaths,
+              borderColor: borderColor,
+              borderWidth: borderWidth,
             ),
           );
         }
@@ -1233,8 +1751,9 @@ class PresentationParser {
           child,
           name == 'cxnSp' ? 'p:nvCxnSpPr' : 'p:nvSpPr',
         );
-        final spPr = child.findAllElements('p:spPr').firstOrNull ?? child.findAllElements('spPr').firstOrNull;
-        final txBody = child.findAllElements('p:txBody').firstOrNull ?? child.findAllElements('txBody').firstOrNull;
+        final spPr = _directChild(child, 'spPr');
+        final txBody = _directChild(child, 'txBody');
+        final styleElem = _directChild(child, 'style');
 
         final ph = child.findAllElements('p:ph').firstOrNull ??
             child.findAllElements('ph').firstOrNull;
@@ -1253,19 +1772,39 @@ class PresentationParser {
           transformContext: transformContext,
         );
 
-        Color? fillColor;
+        _ParsedFill fill = const _ParsedFill();
         Color? borderColor;
         double borderWidth = 0.0;
         double borderRadius = 0.0;
+        double cornerRadiusRatio = 0.0;
         bool isCircle = false;
+        String? presetGeometry;
+        Map<String, double> adjustValues = const {};
+        List<SlideCustomPath>? customPaths;
+        SlideLineEnd? headEnd;
+        SlideLineEnd? tailEnd;
         Uint8List? shapeBlipBytes;
 
         if (spPr != null) {
-          fillColor = _parseColorFromParent(spPr, themeColors);
-          final blipFill = spPr.findAllElements('a:blipFill').firstOrNull ??
-              spPr.findAllElements('blipFill').firstOrNull;
-          final blip = blipFill?.findAllElements('a:blip').firstOrNull ??
-              blipFill?.findAllElements('blip').firstOrNull;
+          final geom = _parsePresetGeometry(spPr);
+          presetGeometry = geom.$1;
+          adjustValues = geom.$2;
+          if (presetGeometry == 'roundRect') {
+            cornerRadiusRatio =
+                PresentationGeometry.roundRectCornerRatio(adjustValues);
+          } else if (presetGeometry == 'ellipse') {
+            isCircle = true;
+          }
+
+          customPaths = PresentationGeometry.parseCustomGeometry(
+            spPr,
+            fallbackWidthEmu: xfrm?.rawWidthEmu ?? 100000,
+            fallbackHeightEmu: xfrm?.rawHeightEmu ?? 100000,
+          );
+
+          fill = _parseFill(spPr, themeColors);
+          final blipFill = _directChild(spPr, 'blipFill');
+          final blip = blipFill != null ? _directChild(blipFill, 'blip') : null;
           if (blip != null) {
             final rEmbed = blip.getAttribute('r:embed');
             if (rEmbed != null && mediaMap.containsKey(rEmbed)) {
@@ -1275,76 +1814,128 @@ class PresentationParser {
               }
             }
           }
-          final ln = spPr.findAllElements('a:ln').firstOrNull ?? spPr.findAllElements('ln').firstOrNull;
-          if (ln != null) {
-            borderColor = _parseColorFromParent(ln, themeColors);
-            final wAttr = ln.getAttribute('w');
-            if (wAttr != null) {
-              final emuW = int.tryParse(wAttr) ?? 0;
-              borderWidth = (emuW / 12700.0).clamp(0.5, 12.0);
-            } else if (borderColor != null) {
-              borderWidth = 1.0;
-            }
-          }
 
-          final prstGeom = spPr.findAllElements('a:prstGeom').firstOrNull ??
-              spPr.findAllElements('prstGeom').firstOrNull;
-          if (prstGeom != null) {
-            final prst = prstGeom.getAttribute('prst');
-            if (prst == 'roundRect') {
-              borderRadius = 8.0;
-            } else if (prst == 'ellipse') {
-              isCircle = true;
+          final ln = _directChild(spPr, 'ln');
+          if (ln != null) {
+            final lnFill = _parseFill(ln, themeColors);
+            if (!lnFill.explicitNoFill) {
+              borderColor = lnFill.color;
+              final wAttr = ln.getAttribute('w');
+              if (wAttr != null) {
+                final emuW = int.tryParse(wAttr) ?? 0;
+                borderWidth = (emuW / 12700.0).clamp(0.5, 12.0);
+              } else if (borderColor != null) {
+                borderWidth = 1.0;
+              }
             }
+            headEnd = SlideLineEnd.fromXml(_directChild(ln, 'headEnd'));
+            tailEnd = SlideLineEnd.fromXml(_directChild(ln, 'tailEnd'));
           }
         }
 
-        fillColor ??= phTemplate?.fillColor;
+        // Inherit preset geometry from placeholder template if not overridden
+        if (presetGeometry == null && customPaths == null && phTemplate != null) {
+          presetGeometry = phTemplate.presetGeometry;
+          adjustValues = phTemplate.adjustValues;
+          customPaths = phTemplate.customPaths;
+          cornerRadiusRatio = phTemplate.cornerRadiusRatio;
+          isCircle = phTemplate.isCircle;
+        }
+
+        final bool isOpenStroke =
+            PresentationGeometry.isOpenStrokePreset(presetGeometry);
+
+        // Style fallback (<p:style><a:fillRef> / <a:lnRef> / <a:fontRef>)
+        Color? styleFontColor;
+        if (styleElem != null) {
+          if (!isOpenStroke &&
+              !fill.explicitNoFill &&
+              fill.color == null &&
+              fill.gradient == null &&
+              shapeBlipBytes == null) {
+            final fillRef = _directChild(styleElem, 'fillRef');
+            if (fillRef != null && fillRef.getAttribute('idx') != '0') {
+              final c = _parseRawColor(fillRef, themeColors);
+              if (c != null) fill = _ParsedFill(color: c);
+            }
+          }
+          final ln = spPr != null ? _directChild(spPr, 'ln') : null;
+          final lnHasNoFill = ln != null && _directChild(ln, 'noFill') != null;
+          if (!lnHasNoFill && borderColor == null) {
+            final lnRef = _directChild(styleElem, 'lnRef');
+            if (lnRef != null && lnRef.getAttribute('idx') != '0') {
+              borderColor = _parseRawColor(lnRef, themeColors);
+              if (borderColor != null && borderWidth <= 0) {
+                borderWidth = 1.0;
+              }
+            }
+          }
+          final fontRef = _directChild(styleElem, 'fontRef');
+          if (fontRef != null && fontRef.getAttribute('idx') != 'none') {
+            styleFontColor = _parseRawColor(fontRef, themeColors);
+          }
+        }
+
+        Color? fillColor = isOpenStroke || fill.explicitNoFill ? null : fill.color;
+        Gradient? fillGradient =
+            isOpenStroke || fill.explicitNoFill ? null : fill.gradient;
+
+        if (!isOpenStroke &&
+            !fill.explicitNoFill &&
+            fillColor == null &&
+            fillGradient == null &&
+            phTemplate != null &&
+            !phTemplate.explicitNoFill) {
+          fillColor = phTemplate.fillColor;
+          fillGradient = phTemplate.fillGradient;
+        }
+
         if (borderColor == null && phTemplate?.borderColor != null) {
           borderColor = phTemplate!.borderColor;
           borderWidth = phTemplate.borderWidth;
         }
 
-        // Parse paragraphs
+        // Open connectors/lines with <a:ln> but no explicit color/width still get default width if colored
+        if (isOpenStroke && borderColor != null && borderWidth <= 0) {
+          borderWidth = 1.0;
+        }
+
+        // Parse paragraphs & text style inheritance
         final paragraphs = <SlideParagraph>[];
-        Alignment verticalAlignment = Alignment.topLeft;
-        EdgeInsets bodyPadding =
+        Alignment verticalAlignment =
+            phTemplate?.verticalAlignment ?? Alignment.topLeft;
+        EdgeInsets bodyPadding = phTemplate?.padding ??
             const EdgeInsets.symmetric(horizontal: 7.2, vertical: 3.6);
-        bool wrapText = true;
+        bool wrapText = phTemplate?.wrapText ?? true;
         double textScale = 1.0;
 
         if (txBody != null) {
-          final bodyPr = txBody.findAllElements('a:bodyPr').firstOrNull ??
-              txBody.findAllElements('bodyPr').firstOrNull;
+          final bodyPr = _directChild(txBody, 'bodyPr');
           if (bodyPr != null) {
             final anchor = bodyPr.getAttribute('anchor');
             if (anchor == 'ctr') {
               verticalAlignment = Alignment.centerLeft;
             } else if (anchor == 'b') {
               verticalAlignment = Alignment.bottomLeft;
+            } else if (anchor == 't') {
+              verticalAlignment = Alignment.topLeft;
             }
 
             final wrapAttr = bodyPr.getAttribute('wrap');
             if (wrapAttr == 'none') {
               wrapText = false;
-            }
-
-            double parseInset(String? raw, double fallback) {
-              if (raw == null) return fallback;
-              final emu = int.tryParse(raw);
-              if (emu == null) return fallback;
-              return (emu / 12700.0).clamp(0.0, 72.0);
+            } else if (wrapAttr == 'square') {
+              wrapText = true;
             }
 
             bodyPadding = EdgeInsets.fromLTRB(
-              parseInset(bodyPr.getAttribute('lIns'), 7.2),
-              parseInset(bodyPr.getAttribute('tIns'), 3.6),
-              parseInset(bodyPr.getAttribute('rIns'), 7.2),
-              parseInset(bodyPr.getAttribute('bIns'), 3.6),
+              _parseInsetPt(bodyPr.getAttribute('lIns'), bodyPadding.left),
+              _parseInsetPt(bodyPr.getAttribute('tIns'), bodyPadding.top),
+              _parseInsetPt(bodyPr.getAttribute('rIns'), bodyPadding.right),
+              _parseInsetPt(bodyPr.getAttribute('bIns'), bodyPadding.bottom),
             );
 
-            final normAutofit = bodyPr.findAllElements('a:normAutofit').firstOrNull ??
-                bodyPr.findAllElements('normAutofit').firstOrNull;
+            final normAutofit = _directChild(bodyPr, 'normAutofit');
             if (normAutofit != null) {
               final fsAttr = normAutofit.getAttribute('fontScale');
               final fsInt = fsAttr != null ? int.tryParse(fsAttr) : null;
@@ -1354,16 +1945,47 @@ class PresentationParser {
             }
           }
 
-          for (final p in txBody.findAllElements('a:p')) {
-            final pPr = p.findAllElements('a:pPr').firstOrNull ?? p.findAllElements('pPr').firstOrNull;
-            TextAlign alignment = TextAlign.left;
+          final lstStyleElem = _directChild(txBody, 'lstStyle');
+          final shapeLevelStyles = lstStyleElem != null
+              ? _parseListStyle(lstStyleElem, themeColors, themeFonts)
+              : const <int, _TextLevelStyle>{};
+          final masterStyles = isPlaceholder
+              ? (layoutTemplate?.masterStylesFor(phType) ?? const <int, _TextLevelStyle>{})
+              : const <int, _TextLevelStyle>{};
+
+          for (final p in _directChildren(txBody, 'p')) {
+            final pPr = _directChild(p, 'pPr');
+            final lvl = int.tryParse(pPr?.getAttribute('lvl') ?? '0') ?? 0;
+
+            var levelStyle = const _TextLevelStyle();
+            if (masterStyles[lvl] != null) {
+              levelStyle = levelStyle.merge(masterStyles[lvl]);
+            }
+            if (phTemplate?.levelStyles[lvl] != null) {
+              levelStyle = levelStyle.merge(phTemplate!.levelStyles[lvl]);
+            } else if (lvl == 0 && phTemplate != null) {
+              levelStyle = levelStyle.merge(_TextLevelStyle(
+                fontSize: phTemplate.defaultFontSize,
+                fontColor: phTemplate.defaultFontColor,
+                bold: phTemplate.defaultBold,
+              ));
+            }
+            if (shapeLevelStyles[lvl] != null) {
+              levelStyle = levelStyle.merge(shapeLevelStyles[lvl]);
+            }
+
+            TextAlign alignment = levelStyle.alignment ?? TextAlign.left;
             bool isBullet = false;
             String? bulletChar;
+            double marginLeft = levelStyle.marginLeft ?? 0.0;
+            double firstLineIndent = levelStyle.firstLineIndent ?? 0.0;
+            double spaceBefore = levelStyle.spaceBefore ?? 0.0;
+            double spaceAfter = levelStyle.spaceAfter ?? 0.0;
+            double? lineSpacing = levelStyle.lineSpacing;
             XmlElement? defRPr;
 
             if (pPr != null) {
-              defRPr = pPr.findAllElements('a:defRPr').firstOrNull ??
-                  pPr.findAllElements('defRPr').firstOrNull;
+              defRPr = _directChild(pPr, 'defRPr');
               final algn = pPr.getAttribute('algn');
               if (algn == 'ctr') {
                 alignment = TextAlign.center;
@@ -1371,60 +1993,68 @@ class PresentationParser {
                 alignment = TextAlign.right;
               } else if (algn == 'just') {
                 alignment = TextAlign.justify;
+              } else if (algn == 'l') {
+                alignment = TextAlign.left;
               }
 
-              final buChar = pPr.findAllElements('a:buChar').firstOrNull ??
-                  pPr.findAllElements('buChar').firstOrNull;
+              final marLAttr = int.tryParse(pPr.getAttribute('marL') ?? '');
+              if (marLAttr != null) {
+                marginLeft = (marLAttr / 12700.0).clamp(0.0, 200.0);
+              }
+              final indentAttr = int.tryParse(pPr.getAttribute('indent') ?? '');
+              if (indentAttr != null) {
+                firstLineIndent = (indentAttr / 12700.0).clamp(-100.0, 100.0);
+              }
+
+              final spcBef = _parseSpacingPt(_directChild(pPr, 'spcBef'));
+              if (spcBef != null) spaceBefore = spcBef;
+              final spcAft = _parseSpacingPt(_directChild(pPr, 'spcAft'));
+              if (spcAft != null) spaceAfter = spcAft;
+              final lnSpc = _parseLineSpacing(_directChild(pPr, 'lnSpc'));
+              if (lnSpc != null) lineSpacing = lnSpc;
+
+              final buChar = _directChild(pPr, 'buChar');
               if (buChar != null) {
                 isBullet = true;
                 bulletChar = buChar.getAttribute('char') ?? '•';
-              } else if (pPr.findAllElements('a:buNone').isEmpty && pPr.getAttribute('lvl') != null) {
+              } else if (_directChild(pPr, 'buAutoNum') != null) {
+                isBullet = true;
+                bulletChar = '•';
+              } else if (_directChild(pPr, 'buNone') == null &&
+                  pPr.getAttribute('lvl') != null) {
                 isBullet = true;
                 bulletChar = '•';
               }
             }
 
             final spans = <SlideTextSpan>[];
-            for (final childNode in p.children) {
-              if (childNode is! XmlElement) continue;
+            for (final childNode in p.children.whereType<XmlElement>()) {
               final nodeName = childNode.name.local;
 
               if (nodeName == 'r' || nodeName == 'fld') {
-                final rPr = childNode.findAllElements('a:rPr').firstOrNull ??
-                    childNode.findAllElements('rPr').firstOrNull;
-                final t = childNode.findAllElements('a:t').firstOrNull ??
-                    childNode.findAllElements('t').firstOrNull;
+                final rPr = _directChild(childNode, 'rPr');
+                final t = _directChild(childNode, 't');
                 final text = t?.innerText ?? '';
                 if (text.isEmpty) continue;
 
-                double fontSize = phTemplate?.defaultFontSize ?? (isTitle ? 28.0 : 16.0);
-                bool bold = phTemplate?.defaultBold ?? isTitle;
-                bool italic = false;
+                double fontSize =
+                    levelStyle.fontSize ?? (isTitle ? 28.0 : 16.0);
+                bool bold = levelStyle.bold ?? isTitle;
+                bool italic = levelStyle.italic ?? false;
                 bool underline = false;
-                Color? fontColor = phTemplate?.defaultFontColor;
-                String? fontFamily;
+                Color? fontColor = levelStyle.fontColor ?? styleFontColor;
+                String? fontFamily = levelStyle.fontFamily;
 
                 void applyRPr(XmlElement? props) {
                   if (props == null) return;
-                  final sz = props.getAttribute('sz');
-                  if (sz != null) {
-                    final szInt = int.tryParse(sz);
-                    if (szInt != null && szInt > 0) {
-                      fontSize = szInt / 100.0;
-                    }
-                  }
-                  final b = props.getAttribute('b');
-                  if (b != null) bold = b == '1' || b == 'true';
-                  final i = props.getAttribute('i');
-                  if (i != null) italic = i == '1' || i == 'true';
+                  final parsed = _parseRPrStyle(props, themeColors, themeFonts);
+                  if (parsed.fontSize != null) fontSize = parsed.fontSize!;
+                  if (parsed.bold != null) bold = parsed.bold!;
+                  if (parsed.italic != null) italic = parsed.italic!;
+                  if (parsed.fontColor != null) fontColor = parsed.fontColor!;
+                  if (parsed.fontFamily != null) fontFamily = parsed.fontFamily!;
                   final u = props.getAttribute('u');
                   if (u != null && u != 'none') underline = true;
-                  fontColor = _parseColorFromParent(props, themeColors) ?? fontColor;
-                  final latin = props.findAllElements('a:latin').firstOrNull ??
-                      props.findAllElements('latin').firstOrNull;
-                  if (latin != null) {
-                    fontFamily = latin.getAttribute('typeface') ?? fontFamily;
-                  }
                 }
 
                 applyRPr(defRPr);
@@ -1453,24 +2083,33 @@ class PresentationParser {
                   alignment: alignment,
                   isBullet: isBullet,
                   bulletChar: bulletChar,
+                  spaceBefore: spaceBefore,
+                  spaceAfter: spaceAfter,
+                  marginLeft: marginLeft,
+                  firstLineIndent: firstLineIndent,
+                  lineSpacing: lineSpacing,
                 ),
               );
             }
           }
         }
 
-        // Only add if there is visual presence (text or background fill or border or image fill)
+        // Only add if there is visual presence (text or fill or gradient or border or image fill)
         final hasText = paragraphs.any((p) => p.plainText.trim().isNotEmpty);
-        final hasVisualBox =
-            fillColor != null || borderColor != null || shapeBlipBytes != null;
+        final hasVisualBox = fillColor != null ||
+            fillGradient != null ||
+            borderColor != null ||
+            shapeBlipBytes != null;
 
         if (hasText || hasVisualBox) {
-          final rect = xfrm?.$1 ??
+          final rect = xfrm?.rect ??
               phTemplate?.rect ??
               (isTitle
                   ? const Rect.fromLTWH(0.08, 0.08, 0.84, 0.16)
                   : _fallbackRectForIndex(autoFlowIndex++));
-          final rot = xfrm?.$2 ?? phTemplate?.rotation ?? 0.0;
+          final rot = xfrm?.rotation ?? phTemplate?.rotation ?? 0.0;
+          final flipH = xfrm?.flipH ?? phTemplate?.flipH ?? false;
+          final flipV = xfrm?.flipV ?? phTemplate?.flipV ?? false;
 
           if (shapeBlipBytes != null && !hasText) {
             elementsOut.add(
@@ -1480,7 +2119,15 @@ class PresentationParser {
                 width: rect.width,
                 height: rect.height,
                 rotation: rot,
+                flipH: flipH,
+                flipV: flipV,
                 borderRadius: borderRadius,
+                cornerRadiusRatio: cornerRadiusRatio,
+                presetGeometry: presetGeometry,
+                adjustValues: adjustValues,
+                customPaths: customPaths,
+                borderColor: borderColor,
+                borderWidth: borderWidth,
                 shapeId: forceBackgroundDecor ? null : shapeId,
                 groupShapeId: forceBackgroundDecor ? null : groupShapeId,
                 isBackgroundDecor: forceBackgroundDecor,
@@ -1503,14 +2150,24 @@ class PresentationParser {
               width: rect.width,
               height: rect.height,
               rotation: rot,
+              flipH: flipH,
+              flipV: flipV,
               shapeId: forceBackgroundDecor ? null : shapeId,
               groupShapeId: forceBackgroundDecor ? null : groupShapeId,
               isBackgroundDecor: isBgDecor,
               fillColor: fillColor,
+              fillGradient: fillGradient,
               borderColor: borderColor,
               borderWidth: borderWidth,
               borderRadius: borderRadius,
+              cornerRadiusRatio: cornerRadiusRatio,
               isCircle: isCircle,
+              presetGeometry: presetGeometry,
+              adjustValues: adjustValues,
+              customPaths: customPaths,
+              headEnd: headEnd,
+              tailEnd: tailEnd,
+              backgroundImageBytes: shapeBlipBytes,
               paragraphs: paragraphs,
               verticalAlignment: verticalAlignment,
               isPlaceholder: isPlaceholder,
@@ -1570,14 +2227,14 @@ class PresentationParser {
           }
 
           if (rows.isNotEmpty) {
-            final rect = xfrm?.$1 ?? _fallbackRectForIndex(autoFlowIndex++);
+            final rect = xfrm?.rect ?? _fallbackRectForIndex(autoFlowIndex++);
             elementsOut.add(
               SlideTableElement(
                 x: rect.left,
                 y: rect.top,
                 width: rect.width,
                 height: rect.height,
-                rotation: xfrm?.$2 ?? 0.0,
+                rotation: xfrm?.rotation ?? 0.0,
                 shapeId: shapeId,
                 groupShapeId: groupShapeId,
                 rows: rows,
@@ -1646,6 +2303,7 @@ class PresentationParser {
           mediaMap: mediaMap,
           mediaCache: mediaCache,
           themeColors: themeColors,
+          themeFonts: themeFonts,
           slideWidthEmu: slideWidthEmu,
           slideHeightEmu: slideHeightEmu,
           elementsOut: elementsOut,
@@ -1661,19 +2319,25 @@ class PresentationParser {
     }
   }
 
-  /// Parses 2D position, dimensions, and rotation from `<a:xfrm>`.
-  static (Rect, double)? _parseTransform({
+  /// Parses 2D position, dimensions, flip, and rotation from `<a:xfrm>`.
+  static _ParsedTransform? _parseTransform({
     required XmlElement? spPr,
     required int slideWidthEmu,
     required int slideHeightEmu,
     _TransformContext? transformContext,
   }) {
     if (spPr == null) return null;
-    final xfrm = spPr.findAllElements('a:xfrm').firstOrNull ?? spPr.findAllElements('xfrm').firstOrNull;
+    final xfrm = _directChild(spPr, 'xfrm') ??
+        spPr.findAllElements('a:xfrm').firstOrNull ??
+        spPr.findAllElements('xfrm').firstOrNull;
     if (xfrm == null) return null;
 
-    final off = xfrm.findAllElements('a:off').firstOrNull ?? xfrm.findAllElements('off').firstOrNull;
-    final ext = xfrm.findAllElements('a:ext').firstOrNull ?? xfrm.findAllElements('ext').firstOrNull;
+    final off = _directChild(xfrm, 'off') ??
+        xfrm.findAllElements('a:off').firstOrNull ??
+        xfrm.findAllElements('off').firstOrNull;
+    final ext = _directChild(xfrm, 'ext') ??
+        xfrm.findAllElements('a:ext').firstOrNull ??
+        xfrm.findAllElements('ext').firstOrNull;
     if (off == null || ext == null) return null;
 
     int x = int.tryParse(off.getAttribute('x') ?? '') ?? 0;
@@ -1682,6 +2346,8 @@ class PresentationParser {
     int h = int.tryParse(ext.getAttribute('cy') ?? '') ?? 0;
 
     if (w <= 0 && h <= 0) return null;
+    final rawW = w;
+    final rawH = h;
     if (w <= 0) w = 12700; // 1pt vertical line
     if (h <= 0) h = 12700; // 1pt horizontal line
 
@@ -1700,13 +2366,24 @@ class PresentationParser {
         rot = rotInt / 60000.0; // 60,000ths of a degree
       }
     }
+    final flipH = xfrm.getAttribute('flipH') == '1' ||
+        xfrm.getAttribute('flipH') == 'true';
+    final flipV = xfrm.getAttribute('flipV') == '1' ||
+        xfrm.getAttribute('flipV') == 'true';
 
     final normX = (x / slideWidthEmu).clamp(-0.5, 2.0);
     final normY = (y / slideHeightEmu).clamp(-0.5, 2.0);
     final normW = (w / slideWidthEmu).clamp(0.001, 2.0);
     final normH = (h / slideHeightEmu).clamp(0.001, 2.0);
 
-    return (Rect.fromLTWH(normX, normY, normW, normH), rot);
+    return _ParsedTransform(
+      rect: Rect.fromLTWH(normX, normY, normW, normH),
+      rotation: rot,
+      flipH: flipH,
+      flipV: flipV,
+      rawWidthEmu: rawW > 0 ? rawW : w,
+      rawHeightEmu: rawH > 0 ? rawH : h,
+    );
   }
 
   /// Fallback rectangle for shapes or images that lack explicit `<a:xfrm>`.
@@ -1718,19 +2395,327 @@ class PresentationParser {
     return Rect.fromLTWH(0.08, top.clamp(0.1, 0.85), 0.84, 0.12);
   }
 
-  /// Extracts color from a parent element (`solidFill`, `gradFill`, etc.).
-  static Color? _parseColorFromParent(XmlElement parent, Map<String, Color> themeColors) {
-    final solidFill = parent.findAllElements('a:solidFill').firstOrNull ??
-        parent.findAllElements('solidFill').firstOrNull;
+  static XmlElement? _directChild(XmlElement parent, String localName) {
+    for (final child in parent.children.whereType<XmlElement>()) {
+      if (child.name.local == localName) return child;
+    }
+    return null;
+  }
+
+  static Iterable<XmlElement> _directChildren(
+    XmlElement parent,
+    String localName,
+  ) {
+    return parent.children
+        .whereType<XmlElement>()
+        .where((c) => c.name.local == localName);
+  }
+
+  static double _parseInsetPt(String? raw, double fallback) {
+    if (raw == null) return fallback;
+    final emu = int.tryParse(raw);
+    if (emu == null) return fallback;
+    return (emu / 12700.0).clamp(0.0, 72.0);
+  }
+
+  static double? _parseSpacingPt(XmlElement? spcElem) {
+    if (spcElem == null) return null;
+    final pts = _directChild(spcElem, 'spcPts');
+    if (pts != null) {
+      final val = int.tryParse(pts.getAttribute('val') ?? '');
+      if (val != null) return (val / 100.0).clamp(0.0, 72.0);
+    }
+    return null;
+  }
+
+  static double? _parseLineSpacing(XmlElement? lnSpcElem) {
+    if (lnSpcElem == null) return null;
+    final pct = _directChild(lnSpcElem, 'spcPct');
+    if (pct != null) {
+      final val = int.tryParse(pct.getAttribute('val') ?? '');
+      if (val != null && val > 0) {
+        return (val / 100000.0 * 1.15).clamp(0.7, 3.0);
+      }
+    }
+    return null;
+  }
+
+  static (double, double, double, double) _parseSrcRect(XmlElement blipFill) {
+    final srcRect = _directChild(blipFill, 'srcRect');
+    if (srcRect == null) return (0.0, 0.0, 0.0, 0.0);
+    double parseSide(String attr) {
+      final raw = int.tryParse(srcRect.getAttribute(attr) ?? '');
+      if (raw == null) return 0.0;
+      return (raw / 100000.0).clamp(-0.5, 0.9);
+    }
+
+    final l = parseSide('l');
+    final t = parseSide('t');
+    final r = parseSide('r');
+    final b = parseSide('b');
+    if (l + r >= 0.98 || t + b >= 0.98) return (0.0, 0.0, 0.0, 0.0);
+    return (l, t, r, b);
+  }
+
+  static double _parseBlipOpacity(XmlElement blip) {
+    final alphaModFix = _directChild(blip, 'alphaModFix');
+    if (alphaModFix != null) {
+      final amt = int.tryParse(alphaModFix.getAttribute('amt') ?? '');
+      if (amt != null) return (amt / 100000.0).clamp(0.0, 1.0);
+    }
+    return 1.0;
+  }
+
+  static (String?, Map<String, double>) _parsePresetGeometry(XmlElement spPr) {
+    final prstGeom = _directChild(spPr, 'prstGeom');
+    if (prstGeom == null) return (null, const {});
+    final prst = prstGeom.getAttribute('prst');
+    final avLst = _directChild(prstGeom, 'avLst');
+    if (avLst == null) return (prst, const {});
+    final adj = <String, double>{};
+    for (final gd in _directChildren(avLst, 'gd')) {
+      final name = gd.getAttribute('name');
+      final fmla = gd.getAttribute('fmla');
+      if (name != null && fmla != null) {
+        final parts = fmla.trim().split(RegExp(r'\s+'));
+        if (parts.length >= 2 && parts[0] == 'val') {
+          final v = double.tryParse(parts[1]);
+          if (v != null) adj[name] = v;
+        }
+      }
+    }
+    return (prst, adj);
+  }
+
+  static Map<String, String> _parseMasterColorMap(XmlDocument doc) {
+    final clrMap = doc.findAllElements('p:clrMap').firstOrNull ??
+        doc.findAllElements('clrMap').firstOrNull;
+    if (clrMap == null) return const {};
+    final map = <String, String>{};
+    for (final attr in clrMap.attributes) {
+      map[attr.name.local] = attr.value;
+    }
+    return map;
+  }
+
+  static Map<String, String> _parseColorMapOverride(
+    XmlDocument doc, {
+    required Map<String, String> fallback,
+  }) {
+    final ovr = doc.findAllElements('p:clrMapOvr').firstOrNull ??
+        doc.findAllElements('clrMapOvr').firstOrNull;
+    if (ovr == null) return fallback;
+    final overrideMapping = _directChild(ovr, 'overrideClrMapping');
+    if (overrideMapping == null) return fallback;
+    final map = <String, String>{...fallback};
+    for (final attr in overrideMapping.attributes) {
+      map[attr.name.local] = attr.value;
+    }
+    return map;
+  }
+
+  static Map<String, Color> _applyColorMap(
+    Map<String, Color> baseTheme,
+    Map<String, String> colorMap,
+  ) {
+    if (colorMap.isEmpty) return baseTheme;
+    final out = <String, Color>{...baseTheme};
+    for (final entry in colorMap.entries) {
+      final resolved = baseTheme[entry.value];
+      if (resolved != null) {
+        out[entry.key] = resolved;
+      }
+    }
+    return out;
+  }
+
+  static String? _resolveFontFamily(
+    String? raw,
+    Map<String, String> themeFonts,
+  ) {
+    if (raw == null || raw.isEmpty) return null;
+    if (raw.startsWith('+mj')) return themeFonts['major'];
+    if (raw.startsWith('+mn')) return themeFonts['minor'];
+    return raw;
+  }
+
+  static _TextLevelStyle _parseRPrStyle(
+    XmlElement props,
+    Map<String, Color> themeColors,
+    Map<String, String> themeFonts,
+  ) {
+    double? fontSize;
+    final sz = props.getAttribute('sz');
+    if (sz != null) {
+      final szInt = int.tryParse(sz);
+      if (szInt != null && szInt > 0) fontSize = szInt / 100.0;
+    }
+    bool? bold;
+    final b = props.getAttribute('b');
+    if (b != null) bold = b == '1' || b == 'true';
+    bool? italic;
+    final i = props.getAttribute('i');
+    if (i != null) italic = i == '1' || i == 'true';
+
+    final fontColor = _parseColorFromParent(props, themeColors);
+    final latin = _directChild(props, 'latin');
+    final fontFamily =
+        _resolveFontFamily(latin?.getAttribute('typeface'), themeFonts);
+
+    return _TextLevelStyle(
+      fontSize: fontSize,
+      fontColor: fontColor,
+      bold: bold,
+      italic: italic,
+      fontFamily: fontFamily,
+    );
+  }
+
+  static Map<int, _TextLevelStyle> _parseListStyle(
+    XmlElement container,
+    Map<String, Color> themeColors,
+    Map<String, String> themeFonts,
+  ) {
+    final map = <int, _TextLevelStyle>{};
+    for (int lvl = 0; lvl < 9; lvl++) {
+      final pPr = _directChild(container, 'lvl${lvl + 1}pPr');
+      if (pPr == null) continue;
+      final defRPr = _directChild(pPr, 'defRPr');
+      final rStyle = defRPr != null
+          ? _parseRPrStyle(defRPr, themeColors, themeFonts)
+          : const _TextLevelStyle();
+
+      TextAlign? alignment;
+      final algn = pPr.getAttribute('algn');
+      if (algn == 'ctr') {
+        alignment = TextAlign.center;
+      } else if (algn == 'r') {
+        alignment = TextAlign.right;
+      } else if (algn == 'just') {
+        alignment = TextAlign.justify;
+      } else if (algn == 'l') {
+        alignment = TextAlign.left;
+      }
+
+      double? marginLeft;
+      final marL = int.tryParse(pPr.getAttribute('marL') ?? '');
+      if (marL != null) marginLeft = (marL / 12700.0).clamp(0.0, 200.0);
+
+      double? firstLineIndent;
+      final ind = int.tryParse(pPr.getAttribute('indent') ?? '');
+      if (ind != null) firstLineIndent = (ind / 12700.0).clamp(-100.0, 100.0);
+
+      map[lvl] = _TextLevelStyle(
+        fontSize: rStyle.fontSize,
+        fontColor: rStyle.fontColor,
+        bold: rStyle.bold,
+        italic: rStyle.italic,
+        fontFamily: rStyle.fontFamily,
+        alignment: alignment,
+        marginLeft: marginLeft,
+        firstLineIndent: firstLineIndent,
+        spaceBefore: _parseSpacingPt(_directChild(pPr, 'spcBef')),
+        spaceAfter: _parseSpacingPt(_directChild(pPr, 'spcAft')),
+        lineSpacing: _parseLineSpacing(_directChild(pPr, 'lnSpc')),
+      );
+    }
+    return map;
+  }
+
+  /// Extracts direct-child fill (solid, gradient, or explicit noFill) from a parent element.
+  /// Never descends into child `<a:ln>` or `<a:effectLst>` elements.
+  static _ParsedFill _parseFill(
+    XmlElement parent,
+    Map<String, Color> themeColors,
+  ) {
+    if (_directChild(parent, 'noFill') != null) {
+      return const _ParsedFill(explicitNoFill: true);
+    }
+
+    final solidFill = _directChild(parent, 'solidFill');
+    if (solidFill != null) {
+      return _ParsedFill(color: _parseRawColor(solidFill, themeColors));
+    }
+
+    final gradFill = _directChild(parent, 'gradFill');
+    if (gradFill != null) {
+      final gradient = _parseGradient(gradFill, themeColors);
+      if (gradient != null) {
+        return _ParsedFill(gradient: gradient);
+      }
+      final gsLst = _directChild(gradFill, 'gsLst');
+      final firstStop = gsLst != null ? _directChild(gsLst, 'gs') : null;
+      if (firstStop != null) {
+        return _ParsedFill(color: _parseRawColor(firstStop, themeColors));
+      }
+    }
+
+    return const _ParsedFill();
+  }
+
+  static Gradient? _parseGradient(
+    XmlElement gradFill,
+    Map<String, Color> themeColors,
+  ) {
+    final gsLst = _directChild(gradFill, 'gsLst');
+    if (gsLst == null) return null;
+
+    final stops = <(double pos, Color color)>[];
+    for (final gs in _directChildren(gsLst, 'gs')) {
+      final posInt = int.tryParse(gs.getAttribute('pos') ?? '0') ?? 0;
+      final c = _parseRawColor(gs, themeColors);
+      if (c != null) {
+        stops.add(((posInt / 100000.0).clamp(0.0, 1.0), c));
+      }
+    }
+    if (stops.length < 2) return null;
+    stops.sort((a, b) => a.$1.compareTo(b.$1));
+
+    final colors = stops.map((s) => s.$2).toList();
+    final stopPositions = stops.map((s) => s.$1).toList();
+
+    final pathElem = _directChild(gradFill, 'path');
+    if (pathElem != null) {
+      return RadialGradient(
+        colors: colors,
+        stops: stopPositions,
+        radius: 0.75,
+      );
+    }
+
+    final lin = _directChild(gradFill, 'lin');
+    final angRaw = int.tryParse(lin?.getAttribute('ang') ?? '0') ?? 0;
+    final rad = (angRaw / 60000.0) * (math.pi / 180.0);
+    final dx = math.cos(rad);
+    final dy = math.sin(rad);
+    final maxAbs = math.max(dx.abs(), dy.abs());
+    final ux = maxAbs > 1e-6 ? dx / maxAbs : 1.0;
+    final uy = maxAbs > 1e-6 ? dy / maxAbs : 0.0;
+
+    return LinearGradient(
+      begin: Alignment(-ux, -uy),
+      end: Alignment(ux, uy),
+      colors: colors,
+      stops: stopPositions,
+    );
+  }
+
+  /// Extracts direct-child solid or first-stop gradient color from a parent element.
+  static Color? _parseColorFromParent(
+    XmlElement parent,
+    Map<String, Color> themeColors,
+  ) {
+    if (_directChild(parent, 'noFill') != null) return null;
+
+    final solidFill = _directChild(parent, 'solidFill');
     if (solidFill != null) {
       return _parseRawColor(solidFill, themeColors);
     }
 
-    final gradFill = parent.findAllElements('a:gradFill').firstOrNull ??
-        parent.findAllElements('gradFill').firstOrNull;
+    final gradFill = _directChild(parent, 'gradFill');
     if (gradFill != null) {
-      final firstStop = gradFill.findAllElements('a:gs').firstOrNull ??
-          gradFill.findAllElements('gs').firstOrNull;
+      final gsLst = _directChild(gradFill, 'gsLst');
+      final firstStop = gsLst != null ? _directChild(gsLst, 'gs') : null;
       if (firstStop != null) {
         return _parseRawColor(firstStop, themeColors);
       }
@@ -1742,7 +2727,8 @@ class PresentationParser {
   /// Resolves raw color elements (`srgbClr`, `schemeClr`, `sysClr`, `prstClr`).
   static Color? _parseRawColor(XmlElement container, Map<String, Color> themeColors) {
     // 1. Exact RGB Hex
-    final srgb = container.findAllElements('a:srgbClr').firstOrNull ??
+    final srgb = _directChild(container, 'srgbClr') ??
+        container.findAllElements('a:srgbClr').firstOrNull ??
         container.findAllElements('srgbClr').firstOrNull;
     if (srgb != null) {
       final val = srgb.getAttribute('val');
@@ -1755,7 +2741,8 @@ class PresentationParser {
     }
 
     // 2. Scheme color lookup
-    final scheme = container.findAllElements('a:schemeClr').firstOrNull ??
+    final scheme = _directChild(container, 'schemeClr') ??
+        container.findAllElements('a:schemeClr').firstOrNull ??
         container.findAllElements('schemeClr').firstOrNull;
     if (scheme != null) {
       final val = scheme.getAttribute('val');
@@ -1774,53 +2761,91 @@ class PresentationParser {
     }
 
     // 3. System color
-    final sys = container.findAllElements('a:sysClr').firstOrNull ??
+    final sys = _directChild(container, 'sysClr') ??
+        container.findAllElements('a:sysClr').firstOrNull ??
         container.findAllElements('sysClr').firstOrNull;
     if (sys != null) {
       final lastClr = sys.getAttribute('lastClr');
       if (lastClr != null) {
         final hex = int.tryParse(lastClr, radix: 16);
         if (hex != null) {
-          return Color(0xFF000000 | hex);
+          return _applyModifiers(Color(0xFF000000 | hex), sys);
         }
       }
     }
 
     // 4. Preset color
-    final prst = container.findAllElements('a:prstClr').firstOrNull ??
+    final prst = _directChild(container, 'prstClr') ??
+        container.findAllElements('a:prstClr').firstOrNull ??
         container.findAllElements('prstClr').firstOrNull;
     if (prst != null) {
       final val = prst.getAttribute('val')?.toLowerCase();
-      return _presetColors[val];
+      final base = _presetColors[val];
+      if (base != null) {
+        return _applyModifiers(base, prst);
+      }
     }
 
     return null;
   }
 
-  /// Applies alpha, luminance modifiers, and tints.
+  /// Applies alpha, tint, shade, luminance, and saturation modifiers.
   static Color _applyModifiers(Color base, XmlElement colorElem) {
-    double alpha = base.a;
-    final alphaElem = colorElem.findAllElements('a:alpha').firstOrNull ??
-        colorElem.findAllElements('alpha').firstOrNull;
-    if (alphaElem != null) {
-      final val = int.tryParse(alphaElem.getAttribute('val') ?? '');
-      if (val != null) alpha = (val / 100000.0).clamp(0.0, 1.0);
+    double r = base.r;
+    double g = base.g;
+    double b = base.b;
+    double a = base.a;
+
+    for (final mod in colorElem.children.whereType<XmlElement>()) {
+      final val = int.tryParse(mod.getAttribute('val') ?? '');
+      if (val == null) continue;
+      final f = val / 100000.0;
+
+      switch (mod.name.local) {
+        case 'alpha':
+          a = f.clamp(0.0, 1.0);
+        case 'alphaMod':
+          a = (a * f).clamp(0.0, 1.0);
+        case 'alphaOff':
+          a = (a + f).clamp(0.0, 1.0);
+        case 'shade':
+          final s = f.clamp(0.0, 1.0);
+          r = (r * s).clamp(0.0, 1.0);
+          g = (g * s).clamp(0.0, 1.0);
+          b = (b * s).clamp(0.0, 1.0);
+        case 'tint':
+          final t = f.clamp(0.0, 1.0);
+          r = (r * t + (1.0 - t)).clamp(0.0, 1.0);
+          g = (g * t + (1.0 - t)).clamp(0.0, 1.0);
+          b = (b * t + (1.0 - t)).clamp(0.0, 1.0);
+        case 'lumMod':
+          final hsl = HSLColor.fromColor(Color.from(alpha: a, red: r, green: g, blue: b));
+          final c = hsl.withLightness((hsl.lightness * f).clamp(0.0, 1.0)).toColor();
+          r = c.r;
+          g = c.g;
+          b = c.b;
+        case 'lumOff':
+          final hsl = HSLColor.fromColor(Color.from(alpha: a, red: r, green: g, blue: b));
+          final c = hsl.withLightness((hsl.lightness + f).clamp(0.0, 1.0)).toColor();
+          r = c.r;
+          g = c.g;
+          b = c.b;
+        case 'satMod':
+          final hsl = HSLColor.fromColor(Color.from(alpha: a, red: r, green: g, blue: b));
+          final c = hsl.withSaturation((hsl.saturation * f).clamp(0.0, 1.0)).toColor();
+          r = c.r;
+          g = c.g;
+          b = c.b;
+        case 'satOff':
+          final hsl = HSLColor.fromColor(Color.from(alpha: a, red: r, green: g, blue: b));
+          final c = hsl.withSaturation((hsl.saturation + f).clamp(0.0, 1.0)).toColor();
+          r = c.r;
+          g = c.g;
+          b = c.b;
+      }
     }
 
-    final lumMod = int.tryParse(colorElem.findAllElements('a:lumMod').firstOrNull?.getAttribute('val') ??
-        colorElem.findAllElements('lumMod').firstOrNull?.getAttribute('val') ?? '');
-    final lumOff = int.tryParse(colorElem.findAllElements('a:lumOff').firstOrNull?.getAttribute('val') ??
-        colorElem.findAllElements('lumOff').firstOrNull?.getAttribute('val') ?? '');
-
-    if (lumMod != null || lumOff != null) {
-      final hsl = HSLColor.fromColor(base);
-      double l = hsl.lightness;
-      if (lumMod != null) l = l * (lumMod / 100000.0);
-      if (lumOff != null) l = l + (lumOff / 100000.0);
-      return hsl.withLightness(l.clamp(0.0, 1.0)).toColor().withValues(alpha: alpha);
-    }
-
-    return base.withValues(alpha: alpha);
+    return Color.from(alpha: a, red: r, green: g, blue: b);
   }
 
   /// Extracts slide-to-slide transition from `<p:transition>`.

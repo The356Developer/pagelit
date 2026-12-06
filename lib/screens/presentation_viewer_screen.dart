@@ -13,11 +13,15 @@ import '../services/display/display_service.dart';
 import '../services/encoding_utils.dart';
 import '../services/gallery_saver.dart';
 import '../services/gemini_share_service.dart';
+import '../services/hand_tracking/hand_tracking_models.dart';
+import '../services/hand_tracking/hand_tracking_prefs.dart';
 import '../services/hand_tracking/hand_tracking_service.dart';
 import '../services/presentation_parser.dart';
 import '../services/session/session_models.dart';
 import '../services/slide_image_precacher.dart';
+import '../widgets/hand_tracking_overlay.dart';
 import '../widgets/page_scrubber.dart';
+import '../widgets/slide_geometry_renderer.dart';
 import 'presenter_view_screen.dart';
 
 enum PresentationViewMode {
@@ -182,6 +186,7 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
           initialSlideIndex: startIdx,
           title: widget.title,
           enableAnimations: _enableAnimations,
+          initialStartHandTracking: startHandTracking,
         ),
       ),
     );
@@ -348,6 +353,7 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
                                               child: SlideCanvasView(
                                                 slide: slide,
                                                 aspectRatio: _deck!.aspectRatio,
+                                                logicalWidth: _deck!.logicalWidthPt,
                                                 themeColors: _deck!.themeColors,
                                                 fontScale: 0.9,
                                                 searchQuery: '',
@@ -585,7 +591,9 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
                     : _startSlideshow,
               ),
             ),
-          if (_isDesktop && _deck != null && _deck!.slides.isNotEmpty) ...[
+          if (HandTrackingService.instance.isSupported &&
+              _deck != null &&
+              _deck!.slides.isNotEmpty)
             Padding(
               padding: const EdgeInsetsDirectional.only(end: 4),
               child: ActionChip(
@@ -599,6 +607,7 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
                 ),
               ),
             ),
+          if (_isDesktop && _deck != null && _deck!.slides.isNotEmpty)
             Padding(
               padding: const EdgeInsetsDirectional.only(end: 4),
               child: ActionChip(
@@ -612,7 +621,6 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
                 ),
               ),
             ),
-          ],
           if (_deck != null && _deck!.slides.isNotEmpty)
             Padding(
               padding: const EdgeInsetsDirectional.only(end: 4),
@@ -1065,6 +1073,7 @@ class _PresentationViewerScreenState extends State<PresentationViewerScreen> {
                     key: ValueKey('slide_canvas_${slide.slideNumber}'),
                     slide: slide,
                     aspectRatio: aspectRatio,
+                    logicalWidth: _deck?.logicalWidthPt,
                     themeColors: _deck?.themeColors ?? const {},
                     searchQuery: _searchQuery,
                     fontScale: _fontScale,
@@ -1532,6 +1541,7 @@ class SlideCanvasView extends StatefulWidget {
     required this.slide,
     required this.aspectRatio,
     required this.themeColors,
+    this.logicalWidth,
     this.searchQuery = '',
     this.fontScale = 1.0,
     this.enableAnimations = true,
@@ -1545,6 +1555,7 @@ class SlideCanvasView extends StatefulWidget {
   final PresentationSlide slide;
   final double aspectRatio;
   final Map<String, Color> themeColors;
+  final double? logicalWidth;
   final String searchQuery;
   final double fontScale;
   final bool enableAnimations;
@@ -1686,13 +1697,37 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
         final canvasH = constraints.maxHeight;
         final safeAspect =
             widget.aspectRatio > 0 ? widget.aspectRatio : (16.0 / 9.0);
-        final logicalW = safeAspect < 1.5 ? 720.0 : 960.0;
+        final logicalW = (widget.logicalWidth != null && widget.logicalWidth! > 0)
+            ? widget.logicalWidth!
+            : (safeAspect < 1.5 ? 720.0 : 960.0);
         final logicalH = logicalW / safeAspect;
         final scale = widget.fontScale;
         final bgCacheW = widget.isThumbnail
             ? 360
             : (canvasW * dpr).round().clamp(128, 1600);
         final imgDecodeScale = logicalW > 0 ? (canvasW / logicalW) : 1.0;
+
+        Widget? bgImageWidget;
+        if (widget.slide.backgroundImage != null) {
+          bgImageWidget = buildCroppedSlideImage(
+            imageBytes: widget.slide.backgroundImage!,
+            width: logicalW,
+            height: logicalH,
+            cacheWidth: bgCacheW,
+            filterQuality:
+                widget.isThumbnail ? FilterQuality.low : FilterQuality.medium,
+            cropLeft: widget.slide.backgroundCropLeft,
+            cropTop: widget.slide.backgroundCropTop,
+            cropRight: widget.slide.backgroundCropRight,
+            cropBottom: widget.slide.backgroundCropBottom,
+          );
+          if (widget.slide.backgroundImageOpacity < 1.0) {
+            bgImageWidget = Opacity(
+              opacity: widget.slide.backgroundImageOpacity,
+              child: bgImageWidget,
+            );
+          }
+        }
 
         return SizedBox(
           width: canvasW,
@@ -1703,22 +1738,17 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
               child: Container(
                 width: logicalW,
                 height: logicalH,
-                color: widget.slide.backgroundColor ?? Colors.white,
+                decoration: BoxDecoration(
+                  color: widget.slide.backgroundGradient != null
+                      ? null
+                      : (widget.slide.backgroundColor ?? Colors.white),
+                  gradient: widget.slide.backgroundGradient,
+                ),
                 child: Stack(
                   clipBehavior: Clip.antiAlias,
                   children: [
-                    if (widget.slide.backgroundImage != null)
-                      Positioned.fill(
-                        child: Image.memory(
-                          widget.slide.backgroundImage!,
-                          fit: BoxFit.cover,
-                          cacheWidth: bgCacheW,
-                          gaplessPlayback: true,
-                          filterQuality: widget.isThumbnail
-                              ? FilterQuality.low
-                              : FilterQuality.medium,
-                        ),
-                      ),
+                    if (bgImageWidget != null)
+                      Positioned.fill(child: bgImageWidget),
 
                     for (int i = 0; i < widget.slide.elements.length; i++)
                       _buildSlideElement(
@@ -1806,23 +1836,98 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
       final cacheW = widget.isThumbnail
           ? 360
           : (width * imgDecodeScale * dpr).round().clamp(128, 1600);
+      final radiusPx = elem.cornerRadiusRatio > 0
+          ? elem.cornerRadiusRatio * min(width, height)
+          : elem.borderRadius * scale;
+
+      Widget img = buildCroppedSlideImage(
+        imageBytes: elem.imageBytes,
+        width: width,
+        height: height,
+        cacheWidth: cacheW,
+        filterQuality:
+            widget.isThumbnail ? FilterQuality.low : FilterQuality.medium,
+        cropLeft: elem.cropLeft,
+        cropTop: elem.cropTop,
+        cropRight: elem.cropRight,
+        cropBottom: elem.cropBottom,
+      );
+      if (elem.flipH || elem.flipV) {
+        img = Transform.flip(flipX: elem.flipH, flipY: elem.flipV, child: img);
+      }
+      if (elem.opacity < 1.0) {
+        img = Opacity(opacity: elem.opacity, child: img);
+      }
+
+      final hasCustomShapeClip =
+          (elem.customPaths != null && elem.customPaths!.isNotEmpty) ||
+              (elem.presetGeometry != null &&
+                  elem.presetGeometry != 'rect' &&
+                  elem.presetGeometry != 'roundRect');
+
+      Widget clippedImg;
+      if (hasCustomShapeClip) {
+        clippedImg = Stack(
+          fit: StackFit.expand,
+          children: [
+            ClipPath(
+              clipper: SlidePictureShapeClipper(
+                presetGeometry: elem.presetGeometry,
+                adjustValues: elem.adjustValues,
+                customPaths: elem.customPaths,
+                flipH: elem.flipH,
+                flipV: elem.flipV,
+              ),
+              child: img,
+            ),
+            if (elem.borderColor != null && elem.borderWidth > 0)
+              IgnorePointer(
+                child: CustomPaint(
+                  painter: SlidePictureBorderPainter(
+                    borderColor: elem.borderColor!,
+                    borderWidth: elem.borderWidth,
+                    presetGeometry: elem.presetGeometry,
+                    adjustValues: elem.adjustValues,
+                    customPaths: elem.customPaths,
+                    flipH: elem.flipH,
+                    flipV: elem.flipV,
+                  ),
+                ),
+              ),
+          ],
+        );
+      } else {
+        clippedImg = ClipRRect(
+          borderRadius: BorderRadius.circular(radiusPx),
+          child: img,
+        );
+        if (elem.borderColor != null && elem.borderWidth > 0) {
+          clippedImg = Stack(
+            fit: StackFit.expand,
+            children: [
+              clippedImg,
+              IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(radiusPx),
+                    border: Border.all(
+                      color: elem.borderColor!,
+                      width: elem.borderWidth.clamp(0.5, 12.0),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
+      }
+
       innerContent = Transform.rotate(
         angle: elem.rotation * (pi / 180.0),
         alignment: Alignment.center,
         child: GestureDetector(
           onTap: () => widget.onImageTap?.call(elem.imageBytes),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(elem.borderRadius * scale),
-            child: Image.memory(
-              elem.imageBytes,
-              fit: BoxFit.contain,
-              cacheWidth: cacheW,
-              gaplessPlayback: true,
-              filterQuality:
-                  widget.isThumbnail ? FilterQuality.low : FilterQuality.medium,
-              errorBuilder: (_, _, _) => const SizedBox.shrink(),
-            ),
-          ),
+          child: clippedImg,
         ),
       );
     } else if (elem is SlideShapeElement) {
@@ -1841,45 +1946,108 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
       };
       final boxAlign = Alignment(ax, elem.verticalAlignment.y);
 
-      innerContent = Transform.rotate(
-        angle: elem.rotation * (pi / 180.0),
-        alignment: Alignment.center,
-        child: Container(
-          decoration: BoxDecoration(
-            color: elem.fillColor,
-            border: elem.borderColor != null && elem.borderWidth > 0
-                ? Border.all(
-                    color: elem.borderColor!,
-                    width: elem.borderWidth.clamp(0.5, 12.0),
-                  )
-                : null,
-            borderRadius: elem.isCircle
-                ? null
-                : BorderRadius.circular(elem.borderRadius),
-            shape: elem.isCircle ? BoxShape.circle : BoxShape.rectangle,
-          ),
-          alignment: boxAlign,
-          padding: EdgeInsets.fromLTRB(padLeft, padTop, padRight, padBottom),
-          child: elem.paragraphs.isEmpty
-              ? const SizedBox.shrink()
-              : ClipRect(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: boxAlign,
-                    child: elem.wrapText
-                        ? SizedBox(
-                            width: innerW * 1.03,
-                            child: _buildShapeTextContent(elem, scale),
-                          )
-                        : _buildShapeTextContent(
-                            elem,
-                            scale,
-                            intrinsicWidth: true,
-                          ),
-                  ),
+      final Widget textWidget = elem.paragraphs.isEmpty
+          ? const SizedBox.shrink()
+          : ClipRect(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: boxAlign,
+                child: elem.wrapText
+                    ? SizedBox(
+                        width: innerW,
+                        child: _buildShapeTextContent(elem, scale),
+                      )
+                    : _buildShapeTextContent(
+                        elem,
+                        scale,
+                        intrinsicWidth: true,
+                        boxTextAlign: firstAlign,
+                      ),
+              ),
+            );
+
+      final useVectorPainter =
+          (elem.customPaths != null && elem.customPaths!.isNotEmpty) ||
+              (elem.presetGeometry != null &&
+                  elem.presetGeometry != 'rect' &&
+                  elem.presetGeometry != 'roundRect') ||
+              elem.headEnd != null ||
+              elem.tailEnd != null;
+
+      if (useVectorPainter) {
+        innerContent = Transform.rotate(
+          angle: elem.rotation * (pi / 180.0),
+          alignment: Alignment.center,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              CustomPaint(
+                painter: SlideShapePainter(element: elem),
+              ),
+              if (elem.paragraphs.isNotEmpty)
+                Container(
+                  alignment: boxAlign,
+                  padding: EdgeInsets.fromLTRB(
+                      padLeft, padTop, padRight, padBottom),
+                  child: textWidget,
                 ),
-        ),
-      );
+            ],
+          ),
+        );
+      } else {
+        final effectiveRadius = elem.cornerRadiusRatio > 0
+            ? elem.cornerRadiusRatio * min(width, height)
+            : elem.borderRadius;
+        final BorderRadius? boxRadius = elem.isCircle
+            ? BorderRadius.all(Radius.elliptical(width / 2, height / 2))
+            : (effectiveRadius > 0
+                ? BorderRadius.circular(effectiveRadius)
+                : null);
+
+        innerContent = Transform.rotate(
+          angle: elem.rotation * (pi / 180.0),
+          alignment: Alignment.center,
+          child: Container(
+            decoration: BoxDecoration(
+              color: elem.fillGradient != null ? null : elem.fillColor,
+              gradient: elem.fillGradient,
+              border: elem.borderColor != null && elem.borderWidth > 0
+                  ? Border.all(
+                      color: elem.borderColor!,
+                      width: elem.borderWidth.clamp(0.5, 12.0),
+                    )
+                  : null,
+              borderRadius: boxRadius,
+            ),
+            alignment: boxAlign,
+            padding: EdgeInsets.fromLTRB(padLeft, padTop, padRight, padBottom),
+            child: elem.backgroundImageBytes != null
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ClipRRect(
+                        borderRadius: boxRadius ?? BorderRadius.zero,
+                        child: buildCroppedSlideImage(
+                          imageBytes: elem.backgroundImageBytes!,
+                          width: width,
+                          height: height,
+                          cacheWidth: widget.isThumbnail
+                              ? 360
+                              : (width * imgDecodeScale * dpr)
+                                  .round()
+                                  .clamp(128, 1600),
+                          filterQuality: widget.isThumbnail
+                              ? FilterQuality.low
+                              : FilterQuality.medium,
+                        ),
+                      ),
+                      Align(alignment: boxAlign, child: textWidget),
+                    ],
+                  )
+                : textWidget,
+          ),
+        );
+      }
     } else if (elem is SlideTableElement) {
       innerContent = _buildTable(elem, scale);
     } else {
@@ -2112,6 +2280,7 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
     SlideShapeElement elem,
     double scale, {
     bool intrinsicWidth = false,
+    TextAlign boxTextAlign = TextAlign.left,
   }) {
     if (elem.paragraphs.isEmpty) return const SizedBox.shrink();
 
@@ -2120,14 +2289,24 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
     final defaultColor =
         isDarkFill ? Colors.white : (widget.themeColors['dk1'] ?? Colors.black87);
 
+    final crossAlign = intrinsicWidth
+        ? switch (boxTextAlign) {
+            TextAlign.center => CrossAxisAlignment.center,
+            TextAlign.right || TextAlign.end => CrossAxisAlignment.end,
+            _ => CrossAxisAlignment.start,
+          }
+        : CrossAxisAlignment.stretch;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment:
-          intrinsicWidth ? CrossAxisAlignment.start : CrossAxisAlignment.stretch,
+      crossAxisAlignment: crossAlign,
       children: [
         for (final para in elem.paragraphs)
           Padding(
             padding: EdgeInsets.only(
+              left: para.isBullet
+                  ? max(0.0, para.marginLeft + para.firstLineIndent)
+                  : para.marginLeft,
               top: para.spaceBefore * scale,
               bottom: para.spaceAfter * scale,
             ),
@@ -2154,7 +2333,12 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
                     text: TextSpan(
                       children: [
                         for (final span in para.spans)
-                          _buildTextSpan(span, scale, defaultColor),
+                          _buildTextSpan(
+                            span,
+                            scale,
+                            defaultColor,
+                            lineSpacing: para.lineSpacing,
+                          ),
                       ],
                     ),
                   ),
@@ -2166,7 +2350,12 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
     );
   }
 
-  TextSpan _buildTextSpan(SlideTextSpan span, double scale, Color defaultColor) {
+  TextSpan _buildTextSpan(
+    SlideTextSpan span,
+    double scale,
+    Color defaultColor, {
+    double? lineSpacing,
+  }) {
     final effectiveFontSize = (span.fontSize * scale).clamp(4.0, 120.0);
     final fontColor = span.fontColor ?? defaultColor;
 
@@ -2177,7 +2366,7 @@ class _SlideCanvasViewState extends State<SlideCanvasView>
       fontStyle: span.italic ? FontStyle.italic : FontStyle.normal,
       decoration: span.underline ? TextDecoration.underline : TextDecoration.none,
       fontFamily: span.fontFamily,
-      height: 1.25,
+      height: lineSpacing ?? 1.15,
     );
 
     if (widget.searchQuery.isEmpty ||
@@ -2275,6 +2464,7 @@ class PresentationSlideshowScreen extends StatefulWidget {
     this.initialSlideIndex = 0,
     required this.title,
     this.enableAnimations = true,
+    this.initialStartHandTracking = false,
   });
 
   final PresentationDeck deck;
@@ -2282,6 +2472,7 @@ class PresentationSlideshowScreen extends StatefulWidget {
   final int initialSlideIndex;
   final String title;
   final bool enableAnimations;
+  final bool initialStartHandTracking;
 
   @override
   State<PresentationSlideshowScreen> createState() =>
@@ -2303,6 +2494,8 @@ class _PresentationSlideshowScreenState
   bool _isAutoPlaying = false;
   bool _isLandscape = false;
   bool _enteredDesktopFullScreen = false;
+  bool _togglingHandTracking = false;
+  List<CameraDeviceInfo> _cameras = const [];
   Timer? _hideControlsTimer;
   late final AnimationController _autoPlayProgressController;
 
@@ -2325,20 +2518,58 @@ class _PresentationSlideshowScreenState
           _advanceStepOrNextSlide(fromAutoPlay: true);
         }
       });
-    if (_isDesktop) {
-      _enterDesktopFullScreenIfNeeded();
-      final ht = HandTrackingService.instance;
-      if (ht.isSupported) {
-        ht.attach((cmd) {
-          if (!mounted) return;
-          if (cmd is NextStepCommand) _advanceStepOrNextSlide();
-          if (cmd is PrevStepCommand) _stepBackOrPrevSlide();
+    final ht = HandTrackingService.instance;
+    if (ht.isSupported) {
+      HandTrackingPrefs.ensureLoaded();
+      ht.attach((cmd) {
+        if (!mounted) return;
+        if (cmd is NextStepCommand) _advanceStepOrNextSlide();
+        if (cmd is PrevStepCommand) _stepBackOrPrevSlide();
+      });
+      if (widget.initialStartHandTracking && !ht.isRunning.value) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !ht.isRunning.value) {
+            _toggleHandTracking();
+          }
         });
       }
+    }
+    if (_isDesktop) {
+      _enterDesktopFullScreenIfNeeded();
     } else {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     }
     _scheduleHideControls();
+  }
+
+  Future<void> _toggleHandTracking() async {
+    if (_togglingHandTracking) return;
+    _togglingHandTracking = true;
+    try {
+      final ht = HandTrackingService.instance;
+      if (!ht.isSupported) return;
+      if (ht.isRunning.value || ht.isStarting.value) {
+        await ht.stop();
+      } else {
+        final cams = _cameras.isNotEmpty ? _cameras : await ht.listCameras();
+        if (mounted && !identical(cams, _cameras)) {
+          setState(() => _cameras = cams);
+        }
+        await ht.start(cameras: cams);
+      }
+    } finally {
+      _togglingHandTracking = false;
+    }
+  }
+
+  Future<void> _openHandTrackingSettings() async {
+    final ht = HandTrackingService.instance;
+    if (_cameras.isEmpty && ht.isSupported) {
+      final cams = await ht.listCameras();
+      if (mounted) setState(() => _cameras = cams);
+    }
+    if (!mounted) return;
+    await showHandTrackingSettingsDialog(context, cameras: _cameras);
   }
 
   Future<void> _enterDesktopFullScreenIfNeeded() async {
@@ -2353,8 +2584,14 @@ class _PresentationSlideshowScreenState
   void dispose() {
     _hideControlsTimer?.cancel();
     _autoPlayProgressController.dispose();
+    final ht = HandTrackingService.instance;
+    if (ht.isSupported) {
+      ht.detach();
+      if (!_isDesktop && (ht.isRunning.value || ht.isStarting.value)) {
+        ht.stop();
+      }
+    }
     if (_isDesktop) {
-      HandTrackingService.instance.detach();
       if (_enteredDesktopFullScreen) {
         windowManager.setFullScreen(false);
       }
@@ -2705,6 +2942,7 @@ class _PresentationSlideshowScreenState
                           child: SlideCanvasView(
                             slide: slide,
                             aspectRatio: widget.deck.aspectRatio,
+                            logicalWidth: widget.deck.logicalWidthPt,
                             themeColors: widget.deck.themeColors,
                             enableAnimations: widget.enableAnimations,
                             revealedStep: _revealedStep,
@@ -2867,7 +3105,33 @@ class _PresentationSlideshowScreenState
                                 );
                               },
                             )
-                          else
+                          else ...[
+                            if (HandTrackingService.instance.isSupported)
+                              AnimatedBuilder(
+                                animation: Listenable.merge([
+                                  HandTrackingService.instance.isRunning,
+                                  HandTrackingService.instance.isStarting,
+                                ]),
+                                builder: (context, _) {
+                                  final ht = HandTrackingService.instance;
+                                  final active = ht.isRunning.value ||
+                                      ht.isStarting.value;
+                                  return IconButton(
+                                    tooltip: active
+                                        ? 'Stop hand gestures'
+                                        : 'Hand gestures',
+                                    icon: Icon(
+                                      active
+                                          ? Icons.front_hand_rounded
+                                          : Icons.back_hand_outlined,
+                                      color: active
+                                          ? const Color(0xFF10B981)
+                                          : Colors.white,
+                                    ),
+                                    onPressed: _toggleHandTracking,
+                                  );
+                                },
+                              ),
                             IconButton(
                               tooltip: l10n.rotateScreen,
                               icon: Icon(
@@ -2878,6 +3142,7 @@ class _PresentationSlideshowScreenState
                               ),
                               onPressed: _toggleLandscape,
                             ),
+                          ],
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
@@ -3005,10 +3270,521 @@ class _PresentationSlideshowScreenState
                 ),
               ),
             ),
+            // Mobile / Standalone Hand-Gesture Edge Glow, Swipe Banner & PiP Camera Card
+            if (HandTrackingService.instance.isSupported)
+              AnimatedBuilder(
+                animation: Listenable.merge([
+                  HandTrackingService.instance.isRunning,
+                  HandTrackingService.instance.isStarting,
+                  HandTrackingService.instance.errorMessage,
+                ]),
+                builder: (context, _) {
+                  final ht = HandTrackingService.instance;
+                  final active = ht.isRunning.value ||
+                      ht.isStarting.value ||
+                      ht.errorMessage.value != null;
+                  if (!active) return const SizedBox.shrink();
+                  return ValueListenableBuilder<HandTrackingFrame>(
+                    valueListenable: ht.latestFrame,
+                    builder: (context, htFrame, _) {
+                      return Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          IgnorePointer(
+                            child: HandTrackingEdgeGlowOverlay(
+                              phase: htFrame.phase,
+                              detectedPose: htFrame.detectedPose,
+                            ),
+                          ),
+                          if (htFrame.phase == ClutchTrackingPhase.swipeNext ||
+                              htFrame.phase == ClutchTrackingPhase.swipePrev)
+                            Positioned(
+                              top: 64,
+                              left: 0,
+                              right: 0,
+                              child: IgnorePointer(
+                                child: Center(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16,
+                                      vertical: 7,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: htFrame.phase ==
+                                              ClutchTrackingPhase.swipeNext
+                                          ? const Color(0xFF059669)
+                                          : const Color(0xFF0284C7),
+                                      borderRadius: BorderRadius.circular(20),
+                                    ),
+                                    child: Text(
+                                      htFrame.phase ==
+                                              ClutchTrackingPhase.swipeNext
+                                          ? 'Next Slide  >>'
+                                          : '<<  Previous Slide',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          Positioned(
+                            right: 14,
+                            bottom: _showControls ? 132 : 18,
+                            child: _MobileHandGestureIndicatorPill(
+                              frame: htFrame,
+                              onOpenSettings: _openHandTrackingSettings,
+                              onRetry: () => ht.start(),
+                              onClose: () => ht.stop(),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  );
+                },
+              ),
           ],
         ),
       ),
     ),
+      ),
+    );
+  }
+}
+
+class _MobileHandGestureIndicatorPill extends StatelessWidget {
+  const _MobileHandGestureIndicatorPill({
+    required this.frame,
+    required this.onOpenSettings,
+    required this.onRetry,
+    required this.onClose,
+  });
+
+  final HandTrackingFrame frame;
+  final VoidCallback onOpenSettings;
+  final VoidCallback onRetry;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final ht = HandTrackingService.instance;
+    final err = ht.errorMessage.value;
+    final starting = ht.isStarting.value;
+
+    return ValueListenableBuilder<HandTrackingMode>(
+      valueListenable: HandTrackingPrefs.trackingMode,
+      builder: (context, mode, _) => ValueListenableBuilder<bool>(
+        valueListenable: HandTrackingPrefs.invertSwipeDirection,
+        builder: (context, inverted, _) {
+          final isPoseMode = mode == HandTrackingMode.pose;
+          final String statusText;
+          final Color statusColor;
+          if (err != null) {
+            statusText = 'Camera error';
+            statusColor = const Color(0xFFEF4444);
+          } else if (starting && !ht.isRunning.value) {
+            statusText = 'Starting gestures...';
+            statusColor = const Color(0xFFF59E0B);
+          } else if (isPoseMode) {
+            switch (frame.phase) {
+              case ClutchTrackingPhase.arming:
+                final isNextPose = inverted
+                    ? frame.detectedPose == DetectedHandPose.peace
+                    : frame.detectedPose == DetectedHandPose.openPalm;
+                final poseEmoji =
+                    frame.detectedPose == DetectedHandPose.peace ? '✌️' : '✋';
+                statusText = isNextPose
+                    ? 'Hold $poseEmoji → Next...'
+                    : 'Hold $poseEmoji ← Prev...';
+                statusColor = isNextPose
+                    ? const Color(0xFF10B981)
+                    : const Color(0xFF38BDF8);
+              case ClutchTrackingPhase.swipeNext:
+                statusText = 'Next Slide ➡';
+                statusColor = const Color(0xFF10B981);
+              case ClutchTrackingPhase.swipePrev:
+                statusText = '⬅ Prev Slide';
+                statusColor = const Color(0xFF38BDF8);
+              case ClutchTrackingPhase.cooldown:
+                statusText = frame.statusMessage ?? 'Lower hand to reset';
+                statusColor = const Color(0xFF10B981);
+              case ClutchTrackingPhase.personIdle:
+                statusText = 'Hand Seen • Show ✋ or ✌️';
+                statusColor = const Color(0xFF38BDF8);
+              case ClutchTrackingPhase.noPerson:
+                statusText = 'Show ✋ (Right) or ✌️ (Left)';
+                statusColor = const Color(0xFF94A3B8);
+              case ClutchTrackingPhase.armed:
+                statusText = 'Pose Ready';
+                statusColor = const Color(0xFF10B981);
+              case ClutchTrackingPhase.off:
+                statusText = 'Gestures Off';
+                statusColor = const Color(0xFF64748B);
+            }
+          } else {
+            switch (frame.phase) {
+              case ClutchTrackingPhase.armed:
+                statusText = 'Hand Ready — Swipe';
+                statusColor = const Color(0xFF10B981);
+              case ClutchTrackingPhase.arming:
+                statusText = 'Hand Detected...';
+                statusColor = const Color(0xFFF59E0B);
+              case ClutchTrackingPhase.swipeNext:
+                statusText = 'Next Slide >>';
+                statusColor = const Color(0xFF10B981);
+              case ClutchTrackingPhase.swipePrev:
+                statusText = '<< Prev Slide';
+                statusColor = const Color(0xFF38BDF8);
+              case ClutchTrackingPhase.cooldown:
+                statusText = 'Resetting...';
+                statusColor = const Color(0xFF10B981);
+              case ClutchTrackingPhase.personIdle:
+                statusText = 'Hand Detected';
+                statusColor = const Color(0xFF38BDF8);
+              case ClutchTrackingPhase.noPerson:
+                statusText = 'Show Hand';
+                statusColor = const Color(0xFF94A3B8);
+              case ClutchTrackingPhase.off:
+                statusText = 'Gestures Off';
+                statusColor = const Color(0xFF64748B);
+            }
+          }
+
+          final leftAction = inverted ? 'Next' : 'Prev';
+          final rightAction = inverted ? 'Prev' : 'Next';
+          final disp = frame.phase == ClutchTrackingPhase.armed
+              ? frame.swipeDisplacementNorm.clamp(-1.0, 1.0)
+              : frame.phase == ClutchTrackingPhase.swipeNext
+                  ? (inverted ? 1.0 : -1.0)
+                  : frame.phase == ClutchTrackingPhase.swipePrev
+                      ? (inverted ? -1.0 : 1.0)
+                      : 0.0;
+          final leftActive = disp < -0.15;
+          final rightActive = disp > 0.15;
+
+          final leftPoseEmoji = inverted ? '✋' : '✌️';
+          final rightPoseEmoji = inverted ? '✌️' : '✋';
+          final leftPoseMatch = inverted
+              ? frame.detectedPose == DetectedHandPose.openPalm
+              : frame.detectedPose == DetectedHandPose.peace;
+          final rightPoseMatch = inverted
+              ? frame.detectedPose == DetectedHandPose.peace
+              : frame.detectedPose == DetectedHandPose.openPalm;
+          final leftFill = frame.phase == ClutchTrackingPhase.swipePrev
+              ? 1.0
+              : (frame.phase == ClutchTrackingPhase.arming && leftPoseMatch
+                  ? frame.armProgress
+                  : 0.0);
+          final rightFill = frame.phase == ClutchTrackingPhase.swipeNext
+              ? 1.0
+              : (frame.phase == ClutchTrackingPhase.arming && rightPoseMatch
+                  ? frame.armProgress
+                  : 0.0);
+
+          return Container(
+            width: isPoseMode ? 248 : 224,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFF14171E).withValues(alpha: 0.92),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: frame.phase == ClutchTrackingPhase.armed ||
+                        frame.phase == ClutchTrackingPhase.swipeNext
+                    ? const Color(0xFF10B981)
+                    : frame.phase == ClutchTrackingPhase.swipePrev
+                        ? const Color(0xFF38BDF8)
+                        : statusColor.withValues(alpha: 0.45),
+                width: frame.phase == ClutchTrackingPhase.armed ||
+                        frame.phase == ClutchTrackingPhase.arming
+                    ? 1.6
+                    : 1,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.45),
+                  blurRadius: 12,
+                  offset: const Offset(0, 4),
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    if (starting && !ht.isRunning.value)
+                      const SizedBox(
+                        width: 10,
+                        height: 10,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          color: Color(0xFFF59E0B),
+                        ),
+                      )
+                    else
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: statusColor,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: statusColor.withValues(alpha: 0.6),
+                              blurRadius: 6,
+                            ),
+                          ],
+                        ),
+                      ),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        statusText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    if (frame.fps > 0 && err == null) ...[
+                      Text(
+                        '${frame.fps.round()}fps',
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    GestureDetector(
+                      onTap: onOpenSettings,
+                      child: const Icon(
+                        Icons.settings_outlined,
+                        size: 15,
+                        color: Colors.white70,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GestureDetector(
+                      onTap: onClose,
+                      child: const Icon(
+                        Icons.close_rounded,
+                        size: 15,
+                        color: Colors.white70,
+                      ),
+                    ),
+                  ],
+                ),
+                if (err != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    err,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.redAccent,
+                      fontSize: 10,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: GestureDetector(
+                      onTap: onRetry,
+                      child: const Text(
+                        'Retry',
+                        style: TextStyle(
+                          color: Color(0xFF10B981),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                ] else if (isPoseMode) ...[
+                  const SizedBox(height: 7),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _PoseDirectionBadge(
+                          emoji: leftPoseEmoji,
+                          label: '⬅ Left (Prev)',
+                          progress: leftFill,
+                          accent: const Color(0xFF38BDF8),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _PoseDirectionBadge(
+                          emoji: rightPoseEmoji,
+                          label: 'Right (Next) ➡',
+                          progress: rightFill,
+                          accent: const Color(0xFF10B981),
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else ...[
+                  const SizedBox(height: 7),
+                  Row(
+                    children: [
+                      Text(
+                        '← $leftAction',
+                        style: TextStyle(
+                          color: leftActive
+                              ? const Color(0xFF38BDF8)
+                              : Colors.white54,
+                          fontSize: 10,
+                          fontWeight:
+                              leftActive ? FontWeight.w800 : FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Container(
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: Colors.white12,
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final trackW = constraints.maxWidth;
+                              final center = trackW * 0.5;
+                              final dotX = (center + disp * (center - 5))
+                                  .clamp(5.0, trackW - 5.0);
+                              return Stack(
+                                alignment: Alignment.center,
+                                children: [
+                                  if (frame.phase ==
+                                          ClutchTrackingPhase.arming &&
+                                      frame.armProgress > 0)
+                                    FractionallySizedBox(
+                                      widthFactor:
+                                          frame.armProgress.clamp(0.0, 1.0),
+                                      child: Container(
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFF59E0B)
+                                              .withValues(alpha: 0.7),
+                                          borderRadius:
+                                              BorderRadius.circular(3),
+                                        ),
+                                      ),
+                                    ),
+                                  Positioned(
+                                    left: dotX - 4,
+                                    child: Container(
+                                      width: 8,
+                                      height: 8,
+                                      decoration: BoxDecoration(
+                                        color: frame.phase ==
+                                                ClutchTrackingPhase.armed
+                                            ? const Color(0xFF10B981)
+                                            : statusColor,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '$rightAction →',
+                        style: TextStyle(
+                          color: rightActive
+                              ? const Color(0xFF10B981)
+                              : Colors.white54,
+                          fontSize: 10,
+                          fontWeight:
+                              rightActive ? FontWeight.w800 : FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _PoseDirectionBadge extends StatelessWidget {
+  const _PoseDirectionBadge({
+    required this.emoji,
+    required this.label,
+    required this.progress,
+    required this.accent,
+  });
+
+  final String emoji;
+  final String label;
+  final double progress;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = progress > 0.05;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+      decoration: BoxDecoration(
+        color: active
+            ? accent.withValues(alpha: 0.22)
+            : Colors.white.withValues(alpha: 0.07),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: active ? accent : Colors.white12,
+          width: active ? 1.3 : 1,
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(emoji, style: const TextStyle(fontSize: 12)),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: active ? Colors.white : Colors.white70,
+                    fontSize: 9.5,
+                    fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: LinearProgressIndicator(
+              value: progress.clamp(0.0, 1.0),
+              minHeight: 3,
+              backgroundColor: Colors.white12,
+              valueColor: AlwaysStoppedAnimation<Color>(accent),
+            ),
+          ),
+        ],
       ),
     );
   }

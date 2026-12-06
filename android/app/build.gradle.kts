@@ -75,4 +75,10 @@ flutter {
 dependencies {
     // Scans user-chosen folders (Storage Access Framework) for PDFs.
     implementation("androidx.documentfile:documentfile:1.0.1")
+
+    // CameraX + ONNX Runtime for mobile on-device hand gesture tracking.
+    implementation("androidx.camera:camera-core:1.6.1")
+    implementation("androidx.camera:camera-camera2:1.6.1")
+    implementation("androidx.camera:camera-lifecycle:1.6.1")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.25.1")
 }

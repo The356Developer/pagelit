@@ -16,6 +16,7 @@ import '../services/presentation_parser.dart';
 import '../services/remote/phone_remote_server.dart';
 import '../services/session/document_session_controller.dart';
 import '../services/session/session_models.dart';
+import '../widgets/hand_tracking_overlay.dart';
 import '../widgets/presentation_stage_canvas.dart';
 import 'presentation_viewer_screen.dart' show SlideCanvasView;
 
@@ -333,9 +334,11 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
         await ht.stop();
         _session.updateGestureFeedback(hudState: GestureHudState.off);
       } else {
-        final cams = await ht.listCameras();
-        if (mounted) setState(() => _cameras = cams);
-        await ht.start();
+        final cams = _cameras.isNotEmpty ? _cameras : await ht.listCameras();
+        if (mounted && !identical(cams, _cameras)) {
+          setState(() => _cameras = cams);
+        }
+        await ht.start(cameras: cams);
       }
     } finally {
       _togglingHandTracking = false;
@@ -562,185 +565,11 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
     );
   }
 
-  void _openHandTrackingSettingsSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: const Color(0xFF1E2128),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-      ),
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setModalState) {
-            return Padding(
-              padding: const EdgeInsets.fromLTRB(24, 20, 24, 28),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      const Icon(
-                        Icons.front_hand_rounded,
-                        color: Color(0xFF10B981),
-                      ),
-                      const SizedBox(width: 10),
-                      const Text(
-                        '2–3m Far-Field Hand Tracking Settings',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const Spacer(),
-                      IconButton(
-                        icon: const Icon(
-                          Icons.close_rounded,
-                          color: Colors.white70,
-                        ),
-                        onPressed: () => Navigator.of(ctx).pop(),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    'Stand 2–3 meters away. Hold an open palm facing the camera at chest/shoulder height (~0.2s) until the screen border glows emerald, then swipe horizontally.',
-                    style: TextStyle(color: Colors.white70, fontSize: 12.5),
-                  ),
-                  const SizedBox(height: 16),
-                  if (_cameras.isNotEmpty) ...[
-                    Row(
-                      children: [
-                        const Text(
-                          'Camera:',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: ValueListenableBuilder<String?>(
-                            valueListenable:
-                                HandTrackingPrefs.preferredCameraId,
-                            builder: (_, preferredId, _) {
-                              final selected = _cameras
-                                      .where((c) => c.id == preferredId)
-                                      .firstOrNull ??
-                                  _cameras.first;
-                              return DropdownButtonHideUnderline(
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF282C35),
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: DropdownButton<CameraDeviceInfo>(
-                                    value: selected,
-                                    dropdownColor: const Color(0xFF282C35),
-                                    isExpanded: true,
-                                    style: const TextStyle(color: Colors.white),
-                                    items: _cameras
-                                        .map(
-                                          (cam) => DropdownMenuItem(
-                                            value: cam,
-                                            child: Text(
-                                              cam.name,
-                                              overflow: TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                        )
-                                        .toList(),
-                                    onChanged: (cam) async {
-                                      if (cam == null) return;
-                                      await HandTrackingPrefs
-                                          .setPreferredCameraId(cam.id);
-                                      if (HandTrackingService
-                                          .instance.isRunning.value) {
-                                        await HandTrackingService.instance
-                                            .start(cameraIndex: cam.index);
-                                      }
-                                    },
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                  ],
-                  ValueListenableBuilder<bool>(
-                    valueListenable: HandTrackingPrefs.invertSwipeDirection,
-                    builder: (_, inverted, _) => SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      activeThumbColor: const Color(0xFF10B981),
-                      title: const Text(
-                        'Invert Swipe Direction',
-                        style: TextStyle(color: Colors.white, fontSize: 14),
-                      ),
-                      subtitle: Text(
-                        inverted
-                            ? 'Swipe Left-to-Right = Next Slide'
-                            : 'Swipe Right-to-Left (turn page) = Next Slide',
-                        style: const TextStyle(
-                          color: Colors.white60,
-                          fontSize: 12,
-                        ),
-                      ),
-                      value: inverted,
-                      onChanged: HandTrackingPrefs.setInvertSwipe,
-                    ),
-                  ),
-                  ValueListenableBuilder<bool>(
-                    valueListenable: HandTrackingPrefs.showProjectorDot,
-                    builder: (_, showDot, _) => SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      activeThumbColor: const Color(0xFF10B981),
-                      title: const Text(
-                        'Show Subtle Status Dot on Projector',
-                        style: TextStyle(color: Colors.white, fontSize: 14),
-                      ),
-                      subtitle: const Text(
-                        'Off by default so the audience projection stays 100% clean',
-                        style: TextStyle(color: Colors.white60, fontSize: 12),
-                      ),
-                      value: showDot,
-                      onChanged: HandTrackingPrefs.setShowProjectorDot,
-                    ),
-                  ),
-                  ValueListenableBuilder<double>(
-                    valueListenable: HandTrackingPrefs.sensitivity,
-                    builder: (_, sens, _) => Row(
-                      children: [
-                        const Text(
-                          'Swipe Sensitivity',
-                          style: TextStyle(color: Colors.white, fontSize: 14),
-                        ),
-                        Expanded(
-                          child: Slider(
-                            value: sens,
-                            min: 0.75,
-                            max: 1.35,
-                            divisions: 6,
-                            activeColor: const Color(0xFF10B981),
-                            label: '${(sens * 100).round()}%',
-                            onChanged: HandTrackingPrefs.setSensitivity,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
+  Future<void> _openHandTrackingSettingsSheet() async {
+    await showHandTrackingSettingsDialog(
+      context,
+      cameras: _cameras,
+      showProjectorDotOption: true,
     );
   }
 
@@ -781,36 +610,50 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
         autofocus: true,
         child: Scaffold(
           backgroundColor: const Color(0xFF121418),
-          body: ValueListenableBuilder<HandTrackingFrame>(
-            valueListenable: HandTrackingService.instance.latestFrame,
-            builder: (context, htFrame, _) {
-              return Stack(
-                fit: StackFit.expand,
-                children: [
-                  ValueListenableBuilder<SessionStateSnapshot>(
-                    valueListenable: _session,
-                    builder: (context, snap, _) {
-                      return Column(
-                        children: [
-                          _buildTopToolbar(snap, htFrame),
-                          if (htFrame.phase == ClutchTrackingPhase.armed ||
-                              htFrame.phase == ClutchTrackingPhase.swipeNext ||
-                              htFrame.phase == ClutchTrackingPhase.swipePrev)
-                            _buildThreeMeterBanner(htFrame),
-                          Expanded(
-                            child: _buildMainSplitWorkspace(snap, htFrame),
-                          ),
-                          if (_showFilmstrip) _buildBottomFilmstrip(snap),
-                        ],
-                      );
-                    },
-                  ),
+          body: AnimatedBuilder(
+            animation: Listenable.merge([
+              HandTrackingService.instance.isRunning,
+              HandTrackingService.instance.isStarting,
+              HandTrackingService.instance.errorMessage,
+            ]),
+            builder: (context, _) {
+              return ValueListenableBuilder<HandTrackingFrame>(
+                valueListenable: HandTrackingService.instance.latestFrame,
+                builder: (context, htFrame, _) {
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ValueListenableBuilder<SessionStateSnapshot>(
+                        valueListenable: _session,
+                        builder: (context, snap, _) {
+                          return Column(
+                            children: [
+                              _buildTopToolbar(snap, htFrame),
+                              if (htFrame.phase == ClutchTrackingPhase.armed ||
+                                  htFrame.phase ==
+                                      ClutchTrackingPhase.swipeNext ||
+                                  htFrame.phase ==
+                                      ClutchTrackingPhase.swipePrev)
+                                _buildThreeMeterBanner(htFrame),
+                              Expanded(
+                                child: _buildMainSplitWorkspace(snap, htFrame),
+                              ),
+                              if (_showFilmstrip) _buildBottomFilmstrip(snap),
+                            ],
+                          );
+                        },
+                      ),
 
-                  // 3-Meter High-Visibility Perimeter Edge Glow
-                  IgnorePointer(
-                    child: _ThreeMeterEdgeGlowOverlay(phase: htFrame.phase),
-                  ),
-                ],
+                      // 3-Meter High-Visibility Perimeter Edge Glow
+                      IgnorePointer(
+                        child: HandTrackingEdgeGlowOverlay(
+                          phase: htFrame.phase,
+                          detectedPose: htFrame.detectedPose,
+                        ),
+                      ),
+                    ],
+                  );
+                },
               );
             },
           ),
@@ -944,12 +787,14 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
               icon: htRunning
                   ? Icons.front_hand_rounded
                   : Icons.back_hand_outlined,
-              label: !htRunning
-                  ? 'Hand Gestures'
-                  : htFrame.phase == ClutchTrackingPhase.armed
-                      ? 'Ready — Wave!'
-                      : 'Gestures On',
-              active: htRunning,
+              label: HandTrackingService.instance.isStarting.value
+                  ? 'Starting...'
+                  : !htRunning
+                      ? 'Hand Gestures'
+                      : htFrame.phase == ClutchTrackingPhase.armed
+                          ? 'Ready — Wave!'
+                          : 'Gestures On',
+              active: htRunning || HandTrackingService.instance.isStarting.value,
               activeColor: htFrame.phase == ClutchTrackingPhase.armed
                   ? const Color(0xFF10B981)
                   : const Color(0xFF059669),
@@ -1328,6 +1173,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
                             child: _buildNextPreviewCard(snap),
                           ),
                           if (HandTrackingService.instance.isRunning.value ||
+                              HandTrackingService.instance.isStarting.value ||
                               HandTrackingService.instance.errorMessage.value !=
                                   null) ...[
                             const SizedBox(width: 10),
@@ -1336,6 +1182,8 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
                               child: _HandTrackingCameraCard(
                                 frame: htFrame,
                                 onOpenSettings: _openHandTrackingSettingsSheet,
+                                onRetry: () =>
+                                    HandTrackingService.instance.start(),
                               ),
                             ),
                           ],
@@ -1448,6 +1296,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
         ),
         slide: curSlide,
         aspectRatio: widget.deck.aspectRatio,
+        logicalWidth: widget.deck.logicalWidthPt,
         themeColors: widget.deck.themeColors,
         enableAnimations: false,
         revealedStep: snap.currentStep + 1,
@@ -1460,6 +1309,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
         key: ValueKey('next_slide_${snap.currentIndex + 1}'),
         slide: nextSlide,
         aspectRatio: widget.deck.aspectRatio,
+        logicalWidth: widget.deck.logicalWidthPt,
         themeColors: widget.deck.themeColors,
         enableAnimations: false,
         isThumbnail: true,
@@ -1719,6 +1569,7 @@ class _PresenterViewScreenState extends State<PresenterViewScreen> {
                           child: SlideCanvasView(
                             slide: s,
                             aspectRatio: widget.deck.aspectRatio,
+                            logicalWidth: widget.deck.logicalWidthPt,
                             themeColors: widget.deck.themeColors,
                             enableAnimations: false,
                             isThumbnail: true,
@@ -1836,70 +1687,52 @@ class _ToolbarChipButton extends StatelessWidget {
   }
 }
 
-/// High-contrast 6px luminous frame around Presenter View so the presenter can
-/// tell at a glance from 3 meters away when the Open-Palm clutch is armed.
-class _ThreeMeterEdgeGlowOverlay extends StatelessWidget {
-  const _ThreeMeterEdgeGlowOverlay({required this.phase});
-
-  final ClutchTrackingPhase phase;
-
-  @override
-  Widget build(BuildContext context) {
-    final (Color? color, double width) = switch (phase) {
-      ClutchTrackingPhase.armed => (const Color(0xFF10B981), 6.0),
-      ClutchTrackingPhase.swipeNext => (const Color(0xFF34D399), 9.0),
-      ClutchTrackingPhase.swipePrev => (const Color(0xFF38BDF8), 9.0),
-      ClutchTrackingPhase.arming => (
-          const Color(0xFF10B981).withValues(alpha: 0.45),
-          3.0,
-        ),
-      _ => (null, 0.0),
-    };
-
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 120),
-      decoration: BoxDecoration(
-        border: color != null ? Border.all(color: color, width: width) : null,
-        boxShadow: color != null && width >= 6.0
-            ? [
-                BoxShadow(
-                  color: color.withValues(alpha: 0.35),
-                  blurRadius: 24,
-                  spreadRadius: 2,
-                  blurStyle: BlurStyle.inner,
-                ),
-              ]
-            : null,
-      ),
-    );
-  }
-}
-
 /// Compact live camera preview + Pose/Hand skeleton card inside Presenter View.
 class _HandTrackingCameraCard extends StatelessWidget {
   const _HandTrackingCameraCard({
     required this.frame,
     required this.onOpenSettings,
+    required this.onRetry,
   });
 
   final HandTrackingFrame frame;
   final VoidCallback onOpenSettings;
+  final VoidCallback onRetry;
 
   @override
   Widget build(BuildContext context) {
     final ht = HandTrackingService.instance;
     final err = ht.errorMessage.value;
+    final starting = ht.isStarting.value;
 
-    final statusLabel = switch (frame.phase) {
-      ClutchTrackingPhase.armed => 'ARMED • SWIPE',
-      ClutchTrackingPhase.arming => 'HOLD PALM...',
-      ClutchTrackingPhase.swipeNext => 'NEXT >>',
-      ClutchTrackingPhase.swipePrev => '<< PREV',
-      ClutchTrackingPhase.cooldown => 'RESETTING',
-      ClutchTrackingPhase.personIdle => 'RAISE OPEN PALM',
-      ClutchTrackingPhase.noPerson => 'SEARCHING (2–3m)',
-      ClutchTrackingPhase.off => 'OFF',
-    };
+    final isPoseMode =
+        HandTrackingPrefs.trackingMode.value == HandTrackingMode.pose;
+    final statusLabel = starting && !ht.isRunning.value
+        ? 'STARTING CAMERA...'
+        : isPoseMode
+            ? switch (frame.phase) {
+                ClutchTrackingPhase.arming =>
+                  frame.detectedPose == DetectedHandPose.peace
+                      ? '✌️ PREV (LEFT)...'
+                      : '✋ NEXT (RIGHT)...',
+                ClutchTrackingPhase.swipeNext => '✋ NEXT >>',
+                ClutchTrackingPhase.swipePrev => '<< PREV ✌️',
+                ClutchTrackingPhase.cooldown => 'LOWER HAND',
+                ClutchTrackingPhase.personIdle => '✌️ LEFT • ✋ RIGHT',
+                ClutchTrackingPhase.noPerson => 'SHOW ✋ OR ✌️',
+                ClutchTrackingPhase.armed => 'POSE READY',
+                ClutchTrackingPhase.off => err != null ? 'CAMERA ERROR' : 'OFF',
+              }
+            : switch (frame.phase) {
+                ClutchTrackingPhase.armed => 'ARMED • SWIPE',
+                ClutchTrackingPhase.arming => 'HOLD PALM...',
+                ClutchTrackingPhase.swipeNext => 'NEXT >>',
+                ClutchTrackingPhase.swipePrev => '<< PREV',
+                ClutchTrackingPhase.cooldown => 'RESETTING',
+                ClutchTrackingPhase.personIdle => 'RAISE OPEN PALM',
+                ClutchTrackingPhase.noPerson => 'SEARCHING (2–3m)',
+                ClutchTrackingPhase.off => err != null ? 'CAMERA ERROR' : 'OFF',
+              };
 
     final badgeColor = switch (frame.phase) {
       ClutchTrackingPhase.armed ||
@@ -1973,17 +1806,66 @@ class _HandTrackingCameraCard extends StatelessWidget {
                     ? Center(
                         child: Padding(
                           padding: const EdgeInsets.all(8),
-                          child: Text(
-                            err,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: Colors.redAccent,
-                              fontSize: 11,
-                            ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                err,
+                                textAlign: TextAlign.center,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.redAccent,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              TextButton.icon(
+                                style: TextButton.styleFrom(
+                                  foregroundColor: const Color(0xFF10B981),
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 2,
+                                  ),
+                                ),
+                                onPressed: onRetry,
+                                icon: const Icon(Icons.refresh_rounded,
+                                    size: 14),
+                                label: const Text(
+                                  'Retry',
+                                  style: TextStyle(fontSize: 11),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       )
-                    : ValueListenableBuilder<int?>(
+                    : starting && !ht.isRunning.value
+                        ? const Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Color(0xFF10B981),
+                                  ),
+                                ),
+                                SizedBox(height: 8),
+                                Text(
+                                  'Starting camera...',
+                                  style: TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : ValueListenableBuilder<int?>(
                         valueListenable: ht.previewTextureId,
                         builder: (context, texId, _) {
                           return Stack(
@@ -1999,7 +1881,8 @@ class _HandTrackingCameraCard extends StatelessWidget {
                                   ),
                                 ),
                               CustomPaint(
-                                painter: _SkeletonHudPainter(frame: frame),
+                                painter:
+                                    HandTrackingSkeletonPainter(frame: frame),
                               ),
                               if (frame.fps > 0)
                                 Positioned(
@@ -2035,98 +1918,4 @@ class _HandTrackingCameraCard extends StatelessWidget {
       ),
     );
   }
-}
-
-class _SkeletonHudPainter extends CustomPainter {
-  const _SkeletonHudPainter({required this.frame});
-
-  final HandTrackingFrame frame;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    // Upper-body active gesture band
-    final topY = frame.activeZoneTopNorm * size.height;
-    final botY = frame.activeZoneBottomNorm * size.height;
-    final zonePaint = Paint()
-      ..color = const Color(0xFF10B981).withValues(alpha: 0.10)
-      ..style = PaintingStyle.fill;
-    canvas.drawRect(Rect.fromLTRB(0, topY, size.width, botY), zonePaint);
-
-    final zoneLine = Paint()
-      ..color = const Color(0xFF10B981).withValues(alpha: 0.40)
-      ..strokeWidth = 1.0;
-    canvas.drawLine(Offset(0, botY), Offset(size.width, botY), zoneLine);
-
-    Offset scalePt(Offset norm) =>
-        Offset(norm.dx * size.width, norm.dy * size.height);
-
-    final bonePaint = Paint()
-      ..color = const Color(0xFF38BDF8).withValues(alpha: 0.85)
-      ..strokeWidth = 2.0
-      ..strokeCap = StrokeCap.round;
-
-    void drawBone(Offset? a, Offset? b) {
-      if (a != null && b != null) {
-        canvas.drawLine(scalePt(a), scalePt(b), bonePaint);
-      }
-    }
-
-    drawBone(frame.leftShoulderNorm, frame.rightShoulderNorm);
-    drawBone(frame.leftShoulderNorm, frame.leftElbowNorm);
-    drawBone(frame.leftElbowNorm, frame.leftWristNorm);
-    drawBone(frame.rightShoulderNorm, frame.rightElbowNorm);
-    drawBone(frame.rightElbowNorm, frame.rightWristNorm);
-
-    // 21-point hand landmarks if present
-    if (frame.handLandmarksNorm.length >= 21) {
-      final handPaint = Paint()
-        ..color = frame.phase == ClutchTrackingPhase.armed
-            ? const Color(0xFF10B981)
-            : const Color(0xFFFBBF24)
-        ..strokeWidth = 1.6;
-      const chains = [
-        [0, 1, 2, 3, 4],
-        [0, 5, 6, 7, 8],
-        [0, 9, 10, 11, 12],
-        [0, 13, 14, 15, 16],
-        [0, 17, 18, 19, 20],
-        [5, 9, 13, 17],
-      ];
-      for (final c in chains) {
-        for (int i = 0; i + 1 < c.length; i++) {
-          canvas.drawLine(
-            scalePt(frame.handLandmarksNorm[c[i]]),
-            scalePt(frame.handLandmarksNorm[c[i + 1]]),
-            handPaint,
-          );
-        }
-      }
-    }
-
-    // Palm target & arming ring
-    if (frame.palmPositionNorm != null) {
-      final p = scalePt(frame.palmPositionNorm!);
-      final ringColor = frame.phase == ClutchTrackingPhase.armed
-          ? const Color(0xFF10B981)
-          : const Color(0xFFF59E0B);
-      canvas.drawCircle(p, 5, Paint()..color = ringColor);
-      if (frame.armProgress > 0.05) {
-        final arcPaint = Paint()
-          ..color = ringColor
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.5;
-        canvas.drawArc(
-          Rect.fromCircle(center: p, radius: 12),
-          -1.57,
-          6.283 * frame.armProgress,
-          false,
-          arcPaint,
-        );
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _SkeletonHudPainter oldDelegate) =>
-      oldDelegate.frame != frame;
 }

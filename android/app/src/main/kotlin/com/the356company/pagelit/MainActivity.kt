@@ -22,6 +22,7 @@ import android.provider.Settings
 import android.content.pm.PackageManager
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import com.the356company.pagelit.vision.AndroidVisionPlugin
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -35,6 +36,7 @@ class MainActivity : FlutterActivity() {
     private val devicePdfsChannelName = "pagelit/device_pdfs"
     private val remoteNetChannelName = "pagelit/remote_net"
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var visionPlugin: AndroidVisionPlugin? = null
 
     /** Supported document extensions (PDF + MS Office). */
     private val supportedExtensions = listOf(".pdf", ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt")
@@ -142,6 +144,7 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        visionPlugin = AndroidVisionPlugin(this, flutterEngine)
         // Warm the intent before the first frame is even drawn.
         startPdfIntent(intent)
     }
@@ -168,7 +171,20 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (visionPlugin?.onRequestPermissionsResult(requestCode, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
     override fun onDestroy() {
+        visionPlugin?.dispose()
+        visionPlugin = null
         releaseMulticastLock()
         super.onDestroy()
     }

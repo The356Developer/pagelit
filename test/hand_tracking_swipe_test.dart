@@ -1,6 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pagelit/services/hand_tracking/clutch_swipe_recognizer.dart';
+import 'package:pagelit/services/hand_tracking/hand_pose_recognizer.dart';
 import 'package:pagelit/services/hand_tracking/hand_tracking_models.dart';
+import 'package:pagelit/services/hand_tracking/hand_tracking_prefs.dart';
 import 'package:pagelit/services/hand_tracking/hand_tracking_service.dart';
 import 'package:pagelit/services/presentation_parser.dart';
 import 'package:pagelit/services/session/document_session_controller.dart';
@@ -143,6 +145,8 @@ void main() {
       startTimerImmediately: false,
     );
     final service = WindowsHandTrackingService();
+    HandTrackingPrefs.trackingMode.value = HandTrackingMode.swipe;
+    addTearDown(() => HandTrackingPrefs.trackingMode.value = HandTrackingMode.pose);
     session.registerInputSource(service);
 
     expect(session.value.currentIndex, 0);
@@ -195,5 +199,151 @@ void main() {
       }
     }
     expect(triggered, 'next');
+  });
+
+  test('selectDefaultCameraIndex skips IR/virtual cameras and respects preferredId', () {
+    const cams = [
+      CameraDeviceInfo(index: 0, id: 'ir_0', name: 'Integrated IR Camera'),
+      CameraDeviceInfo(index: 1, id: 'obs_1', name: 'OBS Virtual Camera'),
+      CameraDeviceInfo(index: 2, id: 'rgb_2', name: 'HD User Facing Webcam'),
+    ];
+
+    expect(WindowsHandTrackingService.selectDefaultCameraIndex(cams), 2);
+    expect(
+      WindowsHandTrackingService.selectDefaultCameraIndex(
+        cams,
+        preferredId: 'obs_1',
+      ),
+      1,
+    );
+    expect(
+      WindowsHandTrackingService.selectDefaultCameraIndex(
+        cams,
+        preferredId: 'missing_cam',
+      ),
+      2,
+    );
+    expect(
+      WindowsHandTrackingService.selectDefaultCameraIndex(const [
+      CameraDeviceInfo(index: 0, id: 'ir_only', name: 'Windows Hello IR'),
+      ]),
+      0,
+    );
+  });
+
+  test('ClutchSwipeRecognizer does not misfire on wind-up or vertical movement', () {
+    final rec = ClutchSwipeRecognizer();
+    int ts = 8000;
+
+    // 1-frame quick move left to wind up, then steady, then slide right -> must only fire 'prev'
+    final triggered = <String>[];
+    for (final pt in [
+      const [0.55, 0.45],
+      const [0.40, 0.45], // 1-frame wind-up left
+      const [0.40, 0.45], // pause
+      const [0.40, 0.45],
+      const [0.40, 0.45],
+      const [0.48, 0.45], // real swipe right
+      const [0.56, 0.45],
+      const [0.64, 0.45],
+      const [0.72, 0.45],
+    ]) {
+      ts += 33;
+      final frame = rec.processRawSample(<Object?, Object?>{
+        'timestampMs': ts,
+        'personDetected': true,
+        'torsoScale': 0.25,
+        'lWrist': pt,
+        'palm': pt,
+      });
+      if (frame.triggeredGesture != null) {
+        triggered.add(frame.triggeredGesture!);
+      }
+    }
+    expect(triggered, ['prev']);
+  });
+
+  test('HandPoseRecognizer triggers next on open palm, prev on peace, and requires release', () {
+    List<double> peaceLandmarks(double cx, double cy, {double scale = 0.08}) {
+      final pts = <List<double>>[
+        [cx, cy + scale * 0.6], // 0 wrist
+        [cx - scale * 0.25, cy + scale * 0.4], // 1 thumb
+        [cx - scale * 0.30, cy + scale * 0.2], // 2
+        [cx - scale * 0.20, cy + scale * 0.1], // 3
+        [cx - scale * 0.10, cy + scale * 0.15], // 4 thumb tucked
+        [cx - scale * 0.35, cy - scale * 0.05], // 5 index mcp
+        [cx - scale * 0.38, cy - scale * 0.40], // 6
+        [cx - scale * 0.40, cy - scale * 0.65], // 7
+        [cx - scale * 0.42, cy - scale * 0.90], // 8 index tip extended
+        [cx - scale * 0.05, cy - scale * 0.10], // 9 middle mcp
+        [cx - scale * 0.05, cy - scale * 0.48], // 10
+        [cx - scale * 0.05, cy - scale * 0.75], // 11
+        [cx - scale * 0.05, cy - scale * 1.00], // 12 middle tip extended
+        [cx + scale * 0.22, cy - scale * 0.05], // 13 ring mcp
+        [cx + scale * 0.22, cy + scale * 0.02], // 14
+        [cx + scale * 0.22, cy + scale * 0.10], // 15
+        [cx + scale * 0.22, cy + scale * 0.20], // 16 ring curled
+        [cx + scale * 0.45, cy + scale * 0.05], // 17 pinky mcp
+        [cx + scale * 0.45, cy + scale * 0.12], // 18
+        [cx + scale * 0.45, cy + scale * 0.18], // 19
+        [cx + scale * 0.45, cy + scale * 0.25], // 20 pinky curled
+      ];
+      return [for (final p in pts) ...p];
+    }
+
+    List<double> fistLandmarks(double cx, double cy, {double scale = 0.08}) {
+      final pts = <List<double>>[
+        [cx, cy + scale * 0.6],
+        [cx - scale * 0.2, cy + scale * 0.4],
+        [cx - scale * 0.25, cy + scale * 0.2],
+        [cx - scale * 0.15, cy + scale * 0.15],
+        [cx - scale * 0.10, cy + scale * 0.20],
+      ];
+      for (final xo in [-0.35, -0.05, 0.22, 0.45]) {
+        pts.add([cx + scale * xo, cy - scale * 0.05]);
+        pts.add([cx + scale * xo, cy + scale * 0.05]);
+        pts.add([cx + scale * xo, cy + scale * 0.15]);
+        pts.add([cx + scale * xo, cy + scale * 0.25]);
+      }
+      return [for (final p in pts) ...p];
+    }
+
+    final poseRec = HandPoseRecognizer();
+    int ts = 1000;
+
+    // 1. Hold Open Palm for ~300ms -> fires 'next' once
+    final openTriggers = <String>[];
+    for (int i = 0; i < 20; i++) {
+      ts += 40;
+      final f = poseRec.processRawSample(_rawSample(tsMs: ts, palmX: 0.5, palmY: 0.45));
+      if (f.triggeredGesture != null) openTriggers.add(f.triggeredGesture!);
+    }
+    expect(openTriggers, ['next']); // Must NOT double-trigger while still holding
+
+    // 2. Release with a closed fist (neutral) for a couple frames -> resets cleanly
+    for (int i = 0; i < 4; i++) {
+      ts += 40;
+      final f = poseRec.processRawSample(<Object?, Object?>{
+        'timestampMs': ts,
+        'personDetected': true,
+        'palm': [0.5, 0.45],
+        'handLandmarks': fistLandmarks(0.5, 0.45),
+      });
+      expect(f.triggeredGesture, isNull);
+    }
+
+    // 3. Hold Peace (2 fingers) for ~300ms -> fires 'prev' once
+    final peaceTriggers = <String>[];
+    for (int i = 0; i < 12; i++) {
+      ts += 40;
+      final f = poseRec.processRawSample(<Object?, Object?>{
+        'timestampMs': ts,
+        'personDetected': true,
+        'palm': [0.5, 0.45],
+        'handLandmarks': peaceLandmarks(0.5, 0.45),
+      });
+      if (f.triggeredGesture != null) peaceTriggers.add(f.triggeredGesture!);
+    }
+    expect(peaceTriggers, ['prev']);
   });
 }

@@ -1,7 +1,9 @@
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Persisted preferences for 2–3m Far-Field Hand Tracking in Presenter Mode.
+import 'hand_tracking_models.dart';
+
+/// Persisted preferences for Far-Field Hand Tracking in Presenter Mode.
 class HandTrackingPrefs {
   HandTrackingPrefs._();
 
@@ -10,6 +12,7 @@ class HandTrackingPrefs {
   static const _keyProjectorDot = 'ht_projector_dot';
   static const _keyPreferredCamId = 'ht_preferred_camera_id';
   static const _keyNotesFontSize = 'presenter_notes_font_size';
+  static const _keyTrackingMode = 'ht_tracking_mode';
 
   /// Default (`false`): swiping hand right-to-left in mirror view (like turning a page) = Next.
   /// When `true`: swiping left-to-right = Next.
@@ -29,6 +32,9 @@ class HandTrackingPrefs {
   static final ValueNotifier<double> speakerNotesFontSize =
       ValueNotifier<double>(18.0);
 
+  static final ValueNotifier<HandTrackingMode> trackingMode =
+      ValueNotifier<HandTrackingMode>(HandTrackingMode.pose);
+
   static bool _loaded = false;
 
   static Future<void> ensureLoaded() async {
@@ -42,6 +48,9 @@ class HandTrackingPrefs {
     preferredCameraId.value = prefs.getString(_keyPreferredCamId);
     speakerNotesFontSize.value =
         (prefs.getDouble(_keyNotesFontSize) ?? 18.0).clamp(13.0, 38.0);
+    trackingMode.value = HandTrackingMode.fromName(
+      prefs.getString(_keyTrackingMode),
+    );
   }
 
   static Future<void> setInvertSwipe(bool value) async {
@@ -78,5 +87,11 @@ class HandTrackingPrefs {
     speakerNotesFontSize.value = clamped;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_keyNotesFontSize, clamped);
+  }
+
+  static Future<void> setTrackingMode(HandTrackingMode mode) async {
+    trackingMode.value = mode;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keyTrackingMode, mode.name);
   }
 }

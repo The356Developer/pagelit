@@ -2,6 +2,26 @@ import 'dart:ui';
 
 import '../session/session_models.dart';
 
+/// Interaction style for camera-based presentation control.
+enum HandTrackingMode {
+  pose,
+  swipe;
+
+  static HandTrackingMode fromName(String? raw) {
+    return HandTrackingMode.values.firstWhere(
+      (e) => e.name == raw,
+      orElse: () => HandTrackingMode.pose,
+    );
+  }
+}
+
+/// Static pose detected from the 21 hand landmarks.
+enum DetectedHandPose {
+  none,
+  openPalm,
+  peace,
+}
+
 /// Webcam device descriptor returned by the native MediaFoundation backend.
 class CameraDeviceInfo {
   const CameraDeviceInfo({
@@ -64,6 +84,7 @@ class HandTrackingFrame {
     this.estimatedDistanceMeters = 0.0,
     this.fps = 0.0,
     this.usingGpu = false,
+    this.frameAspectRatio = 16.0 / 9.0,
     this.activeZoneTopNorm = 0.12,
     this.activeZoneBottomNorm = 0.72,
     this.palmPositionNorm,
@@ -75,6 +96,7 @@ class HandTrackingFrame {
     this.rightWristNorm,
     this.handLandmarksNorm = const [],
     this.extendedFingers = 0,
+    this.detectedPose = DetectedHandPose.none,
     this.triggeredGesture,
     this.statusMessage,
   });
@@ -92,6 +114,7 @@ class HandTrackingFrame {
 
   final double fps;
   final bool usingGpu;
+  final double frameAspectRatio;
 
   /// Normalized Y bounds (`0..1` in mirrored camera view) of the upper-body gesture zone.
   final double activeZoneTopNorm;
@@ -110,6 +133,7 @@ class HandTrackingFrame {
   final List<Offset> handLandmarksNorm;
 
   final int extendedFingers;
+  final DetectedHandPose detectedPose;
 
   /// `'next'` or `'prev'` on the exact frame a swipe triggers, else `null`.
   final String? triggeredGesture;
@@ -147,6 +171,8 @@ class HandTrackingFrame {
           (map['estimatedDistanceMeters'] as num?)?.toDouble() ?? 0.0,
       fps: (map['fps'] as num?)?.toDouble() ?? 0.0,
       usingGpu: (map['usingGpu'] as bool?) ?? false,
+      frameAspectRatio:
+          (map['frameAspectRatio'] as num?)?.toDouble() ?? (16.0 / 9.0),
       activeZoneTopNorm: (map['activeZoneTop'] as num?)?.toDouble() ?? 0.10,
       activeZoneBottomNorm:
           (map['activeZoneBottom'] as num?)?.toDouble() ?? 0.72,

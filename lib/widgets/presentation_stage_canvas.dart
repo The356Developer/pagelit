@@ -241,6 +241,7 @@ class _PresentationStageCanvasState extends State<PresentationStageCanvas> {
                       child: SlideCanvasView(
                         slide: slide,
                         aspectRatio: widget.deck.aspectRatio,
+                        logicalWidth: widget.deck.logicalWidthPt,
                         themeColors: widget.deck.themeColors,
                         enableAnimations: snap.enableAnimations,
                         revealedStep: snap.currentStep,

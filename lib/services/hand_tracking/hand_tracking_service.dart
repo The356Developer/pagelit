@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../session/session_input_source.dart';
 import '../session/session_models.dart';
 import 'clutch_swipe_recognizer.dart';
+import 'hand_pose_recognizer.dart';
 import 'hand_tracking_models.dart';
 import 'hand_tracking_prefs.dart';
 
@@ -15,7 +16,7 @@ abstract class HandTrackingService implements SessionInputSource {
   static final HandTrackingService instance = _createPlatformInstance();
 
   static HandTrackingService _createPlatformInstance() {
-    if (Platform.isWindows) {
+    if (Platform.isWindows || Platform.isAndroid) {
       return WindowsHandTrackingService();
     }
     return UnsupportedHandTrackingService();
@@ -23,12 +24,13 @@ abstract class HandTrackingService implements SessionInputSource {
 
   bool get isSupported;
   ValueListenable<bool> get isRunning;
+  ValueListenable<bool> get isStarting;
   ValueListenable<int?> get previewTextureId;
   ValueListenable<HandTrackingFrame> get latestFrame;
   ValueListenable<String?> get errorMessage;
 
   Future<List<CameraDeviceInfo>> listCameras();
-  Future<bool> start({int? cameraIndex});
+  Future<bool> start({int? cameraIndex, List<CameraDeviceInfo>? cameras});
   Future<void> stop();
 }
 
@@ -41,6 +43,7 @@ class WindowsHandTrackingService implements HandTrackingService {
   static const EventChannel _events = EventChannel('pagelit/vision_events');
 
   final ValueNotifier<bool> _isRunning = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _isStarting = ValueNotifier<bool>(false);
   final ValueNotifier<int?> _textureId = ValueNotifier<int?>(null);
   final ValueNotifier<HandTrackingFrame> _latestFrame =
       ValueNotifier<HandTrackingFrame>(
@@ -48,7 +51,8 @@ class WindowsHandTrackingService implements HandTrackingService {
   );
   final ValueNotifier<String?> _errorMessage = ValueNotifier<String?>(null);
 
-  final ClutchSwipeRecognizer _recognizer = ClutchSwipeRecognizer();
+  final ClutchSwipeRecognizer _swipeRecognizer = ClutchSwipeRecognizer();
+  final HandPoseRecognizer _poseRecognizer = HandPoseRecognizer();
   StreamSubscription<dynamic>? _eventSub;
   SessionCommandSink? _commandSink;
   bool _startInFlight = false;
@@ -65,6 +69,9 @@ class WindowsHandTrackingService implements HandTrackingService {
 
   @override
   ValueListenable<bool> get isRunning => _isRunning;
+
+  @override
+  ValueListenable<bool> get isStarting => _isStarting;
 
   @override
   ValueListenable<int?> get previewTextureId => _textureId;
@@ -102,10 +109,42 @@ class WindowsHandTrackingService implements HandTrackingService {
     }
   }
 
+  /// Selects the preferred camera if still present; otherwise skips IR,
+  /// Windows Hello, depth, or virtual cameras when a physical webcam exists.
+  @visibleForTesting
+  static int selectDefaultCameraIndex(
+    List<CameraDeviceInfo> cams, {
+    String? preferredId,
+  }) {
+    if (cams.isEmpty) return 0;
+    if (preferredId != null) {
+      final match = cams.where((c) => c.id == preferredId).firstOrNull;
+      if (match != null) return match.index;
+    }
+    const deprioritizedKeywords = [
+      'ir camera',
+      'infrared',
+      'windows hello',
+      'depth',
+      'virtual',
+      'obs ',
+      'obs-camera',
+      'droidcam',
+      'iriun',
+      'snap camera',
+    ];
+    final physical = cams.where((c) {
+      final lower = c.name.toLowerCase();
+      return !deprioritizedKeywords.any(lower.contains);
+    }).firstOrNull;
+    return (physical ?? cams.first).index;
+  }
+
   @override
-  Future<bool> start({int? cameraIndex}) async {
+  Future<bool> start({int? cameraIndex, List<CameraDeviceInfo>? cameras}) async {
     if (_startInFlight) return false;
     _startInFlight = true;
+    _isStarting.value = true;
     final myEpoch = ++_lifecycleEpoch;
 
     try {
@@ -115,13 +154,12 @@ class WindowsHandTrackingService implements HandTrackingService {
 
       int resolvedIndex = cameraIndex ?? 0;
       if (cameraIndex == null) {
-        final cams = await listCameras();
+        final cams = cameras ?? await listCameras();
         if (myEpoch != _lifecycleEpoch) return false;
-        final preferredId = HandTrackingPrefs.preferredCameraId.value;
-        if (preferredId != null) {
-          final match = cams.where((c) => c.id == preferredId).firstOrNull;
-          if (match != null) resolvedIndex = match.index;
-        }
+        resolvedIndex = selectDefaultCameraIndex(
+          cams,
+          preferredId: HandTrackingPrefs.preferredCameraId.value,
+        );
       }
 
       final resp = await _channel.invokeMapMethod<String, Object?>('start', {
@@ -145,7 +183,8 @@ class WindowsHandTrackingService implements HandTrackingService {
       }
 
       _textureId.value = (resp?['textureId'] as num?)?.toInt();
-      _recognizer.reset();
+      _swipeRecognizer.reset();
+      _poseRecognizer.reset();
       _isRunning.value = true;
       _latestFrame.value = const HandTrackingFrame(
         phase: ClutchTrackingPhase.noPerson,
@@ -160,7 +199,7 @@ class WindowsHandTrackingService implements HandTrackingService {
       );
       return true;
     } on MissingPluginException {
-      _errorMessage.value = 'Native Windows vision engine is not available.';
+      _errorMessage.value = 'Native vision engine is not available.';
       _isRunning.value = false;
       return false;
     } on PlatformException catch (e) {
@@ -169,6 +208,7 @@ class WindowsHandTrackingService implements HandTrackingService {
       return false;
     } finally {
       _startInFlight = false;
+      _isStarting.value = false;
     }
   }
 
@@ -178,11 +218,19 @@ class WindowsHandTrackingService implements HandTrackingService {
 
   void _onRawVisionSample(dynamic raw) {
     if (raw is! Map<Object?, Object?>) return;
-    final frame = _recognizer.processRawSample(
-      raw,
-      sensitivity: HandTrackingPrefs.sensitivity.value,
-      invertSwipe: HandTrackingPrefs.invertSwipeDirection.value,
-    );
+    final sensitivity = HandTrackingPrefs.sensitivity.value;
+    final invertSwipe = HandTrackingPrefs.invertSwipeDirection.value;
+    final frame = HandTrackingPrefs.trackingMode.value == HandTrackingMode.pose
+        ? _poseRecognizer.processRawSample(
+            raw,
+            sensitivity: sensitivity,
+            invertSwipe: invertSwipe,
+          )
+        : _swipeRecognizer.processRawSample(
+            raw,
+            sensitivity: sensitivity,
+            invertSwipe: invertSwipe,
+          );
     _latestFrame.value = frame;
 
     final trig = frame.triggeredGesture;
@@ -217,6 +265,7 @@ class WindowsHandTrackingService implements HandTrackingService {
 
 class UnsupportedHandTrackingService implements HandTrackingService {
   final ValueNotifier<bool> _isRunning = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> _isStarting = ValueNotifier<bool>(false);
   final ValueNotifier<int?> _textureId = ValueNotifier<int?>(null);
   final ValueNotifier<HandTrackingFrame> _latestFrame =
       ValueNotifier<HandTrackingFrame>(
@@ -237,6 +286,9 @@ class UnsupportedHandTrackingService implements HandTrackingService {
   ValueListenable<bool> get isRunning => _isRunning;
 
   @override
+  ValueListenable<bool> get isStarting => _isStarting;
+
+  @override
   ValueListenable<int?> get previewTextureId => _textureId;
 
   @override
@@ -255,7 +307,8 @@ class UnsupportedHandTrackingService implements HandTrackingService {
   Future<List<CameraDeviceInfo>> listCameras() async => const [];
 
   @override
-  Future<bool> start({int? cameraIndex}) async => false;
+  Future<bool> start({int? cameraIndex, List<CameraDeviceInfo>? cameras}) async =>
+      false;
 
   @override
   Future<void> stop() async {}

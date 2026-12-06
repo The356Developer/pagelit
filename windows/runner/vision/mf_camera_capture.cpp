@@ -44,7 +44,8 @@ void YuvToRgbPixel(int y, int u, int v, uint8_t* r, uint8_t* g, uint8_t* b) {
 
 enum class ActiveSubtype { kRgb32, kNv12, kYuy2 };
 
-// Selects the best 720p or 1080p native stream format for 2-3m far-field clarity.
+// Selects the best 720p or 1080p native stream format for 2-3m far-field clarity,
+// preferring zero-conversion uncompressed formats when resolution & fps match.
 void TrySelectOptimalNativeResolution(IMFSourceReader* reader) {
   DWORD best_index = 0;
   int best_score = -1;
@@ -62,8 +63,10 @@ void TrySelectOptimalNativeResolution(IMFSourceReader* reader) {
     UINT32 h = 0;
     UINT32 fps_num = 30;
     UINT32 fps_den = 1;
+    GUID subtype = GUID_NULL;
     MFGetAttributeSize(native_type, MF_MT_FRAME_SIZE, &w, &h);
     MFGetAttributeRatio(native_type, MF_MT_FRAME_RATE, &fps_num, &fps_den);
+    native_type->GetGUID(MF_MT_SUBTYPE, &subtype);
     const double fps =
         fps_den > 0 ? static_cast<double>(fps_num) / fps_den : 30.0;
 
@@ -80,6 +83,11 @@ void TrySelectOptimalNativeResolution(IMFSourceReader* reader) {
 
     if (fps >= 24.0 && fps <= 61.0) {
       score += 300;
+    }
+
+    if (subtype == MFVideoFormat_NV12 || subtype == MFVideoFormat_YUY2 ||
+        subtype == MFVideoFormat_RGB32) {
+      score += 50;
     }
 
     if (score > best_score) {
@@ -103,12 +111,73 @@ void TrySelectOptimalNativeResolution(IMFSourceReader* reader) {
   }
 }
 
+bool TryExtractOutputFormat(IMFMediaType* media_type,
+                            ActiveSubtype* subtype_out, int* width_out,
+                            int* height_out, int* stride_out) {
+  if (media_type == nullptr) return false;
+  GUID subtype_guid = GUID_NULL;
+  if (FAILED(media_type->GetGUID(MF_MT_SUBTYPE, &subtype_guid))) {
+    return false;
+  }
+
+  ActiveSubtype tag;
+  int default_bpp = 0;
+  if (subtype_guid == MFVideoFormat_RGB32) {
+    tag = ActiveSubtype::kRgb32;
+    default_bpp = 4;
+  } else if (subtype_guid == MFVideoFormat_NV12) {
+    tag = ActiveSubtype::kNv12;
+    default_bpp = 1;
+  } else if (subtype_guid == MFVideoFormat_YUY2) {
+    tag = ActiveSubtype::kYuy2;
+    default_bpp = 2;
+  } else {
+    return false;
+  }
+
+  UINT32 w = 0;
+  UINT32 h = 0;
+  MFGetAttributeSize(media_type, MF_MT_FRAME_SIZE, &w, &h);
+  if (w == 0 || h == 0) return false;
+
+  UINT32 raw_stride = 0;
+  int stride = static_cast<int>(w) * default_bpp;
+  if (SUCCEEDED(media_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride))) {
+    stride = static_cast<int>(static_cast<INT32>(raw_stride));
+  } else {
+    LONG calc_stride = 0;
+    if (SUCCEEDED(MFGetStrideForBitmapInfoHeader(subtype_guid.Data1, w,
+                                                 &calc_stride))) {
+      stride = static_cast<int>(calc_stride);
+    }
+  }
+
+  *subtype_out = tag;
+  *width_out = static_cast<int>(w);
+  *height_out = static_cast<int>(h);
+  *stride_out = stride;
+  return true;
+}
+
 bool ConfigureOutputFormat(IMFSourceReader* reader, ActiveSubtype* subtype_out,
                            int* width_out, int* height_out, int* stride_out) {
-  const GUID candidates[] = {MFVideoFormat_RGB32, MFVideoFormat_NV12,
-                             MFVideoFormat_YUY2};
-  const ActiveSubtype tags[] = {ActiveSubtype::kRgb32, ActiveSubtype::kNv12,
-                                ActiveSubtype::kYuy2};
+  // Fast path: if the selected native type is already NV12/YUY2/RGB32, avoid
+  // an extra SetCurrentMediaType round-trip and color-conversion MFT setup.
+  {
+    IMFMediaType* current = nullptr;
+    if (SUCCEEDED(reader->GetCurrentMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+            &current)) &&
+        current != nullptr) {
+      const bool ok = TryExtractOutputFormat(current, subtype_out, width_out,
+                                             height_out, stride_out);
+      SafeRelease(&current);
+      if (ok) return true;
+    }
+  }
+
+  const GUID candidates[] = {MFVideoFormat_NV12, MFVideoFormat_YUY2,
+                             MFVideoFormat_RGB32};
 
   for (size_t i = 0; i < 3; ++i) {
     IMFMediaType* out_type = nullptr;
@@ -127,33 +196,10 @@ bool ConfigureOutputFormat(IMFSourceReader* reader, ActiveSubtype* subtype_out,
               static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
               &actual)) &&
           actual != nullptr) {
-        UINT32 w = 0;
-        UINT32 h = 0;
-        MFGetAttributeSize(actual, MF_MT_FRAME_SIZE, &w, &h);
-        UINT32 raw_stride = 0;
-        const int default_bpp =
-            (tags[i] == ActiveSubtype::kRgb32)
-                ? 4
-                : (tags[i] == ActiveSubtype::kYuy2 ? 2 : 1);
-        int stride = static_cast<int>(w) * default_bpp;
-        if (SUCCEEDED(
-                actual->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride))) {
-          stride = static_cast<int>(static_cast<INT32>(raw_stride));
-        } else {
-          LONG calc_stride = 0;
-          if (SUCCEEDED(MFGetStrideForBitmapInfoHeader(candidates[i].Data1, w,
-                                                       &calc_stride))) {
-            stride = static_cast<int>(calc_stride);
-          }
-        }
+        const bool ok = TryExtractOutputFormat(actual, subtype_out, width_out,
+                                               height_out, stride_out);
         SafeRelease(&actual);
-        if (w > 0 && h > 0) {
-          *subtype_out = tags[i];
-          *width_out = static_cast<int>(w);
-          *height_out = static_cast<int>(h);
-          *stride_out = stride;
-          return true;
-        }
+        if (ok) return true;
       }
     }
   }
@@ -374,15 +420,16 @@ bool MfCameraCapture::Start(int camera_index, FrameCallback on_frame,
   {
     std::lock_guard<std::mutex> s_lock(startup_mutex_);
     startup_state_ = 0;
+    startup_stage_ = "starting camera thread";
     startup_error_.clear();
   }
 
   worker_ = std::thread(&MfCameraCapture::WorkerLoop, this, camera_index);
 
-  // Wait up to 4 seconds for camera initialization result (or early cancel)
+  // Wait up to 12 seconds for cold-start webcam + FrameServer init (or cancel)
   {
     std::unique_lock<std::mutex> s_lock(startup_mutex_);
-    startup_cv_.wait_for(s_lock, std::chrono::seconds(4), [this]() {
+    startup_cv_.wait_for(s_lock, std::chrono::seconds(12), [this]() {
       return startup_state_ != 0 || stop_requested_.load();
     });
 
@@ -390,9 +437,13 @@ bool MfCameraCapture::Start(int camera_index, FrameCallback on_frame,
       if (error_out != nullptr) {
         if (stop_requested_.load()) {
           *error_out = "Hand tracking startup was cancelled.";
+        } else if (!startup_error_.empty()) {
+          *error_out = startup_error_;
+        } else if (!startup_stage_.empty()) {
+          *error_out =
+              "Timed out opening webcam (" + startup_stage_ + ").";
         } else {
-          *error_out = startup_error_.empty() ? "Timed out opening webcam."
-                                              : startup_error_;
+          *error_out = "Timed out opening webcam.";
         }
       }
       s_lock.unlock();
@@ -425,6 +476,11 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
   const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool need_co_uninit = SUCCEEDED(co_hr);
 
+  auto set_stage = [&](const char* stage) {
+    std::lock_guard<std::mutex> s_lock(startup_mutex_);
+    startup_stage_ = stage;
+  };
+
   auto signal_startup = [&](int state, const std::string& err) {
     {
       std::lock_guard<std::mutex> s_lock(startup_mutex_);
@@ -434,6 +490,7 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
     startup_cv_.notify_all();
   };
 
+  set_stage("initializing Media Foundation");
   if (FAILED(MFStartup(MF_VERSION))) {
     signal_startup(-1, "Windows Media Foundation initialization failed.");
     if (need_co_uninit) CoUninitialize();
@@ -444,6 +501,7 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
   IMFActivate** devices = nullptr;
   UINT32 count = 0;
 
+  set_stage("enumerating cameras");
   if (FAILED(MFCreateAttributes(&enum_attrs, 1)) ||
       FAILED(enum_attrs->SetGUID(
           MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
@@ -461,6 +519,7 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
           ? static_cast<UINT32>(camera_index)
           : 0u;
 
+  set_stage("activating camera");
   IMFMediaSource* source = nullptr;
   HRESULT hr = devices[chosen]->ActivateObject(IID_PPV_ARGS(&source));
   for (UINT32 i = 0; i < count; ++i) {
@@ -468,6 +527,14 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
   }
   CoTaskMemFree(devices);
   SafeRelease(&enum_attrs);
+
+  if (stop_requested_.load()) {
+    SafeRelease(&source);
+    signal_startup(-1, "Hand tracking startup was cancelled.");
+    MFShutdown();
+    if (need_co_uninit) CoUninitialize();
+    return;
+  }
 
   if (FAILED(hr) || source == nullptr) {
     signal_startup(
@@ -484,10 +551,19 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
     reader_attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
   }
 
+  set_stage("creating video reader");
   IMFSourceReader* reader = nullptr;
   hr = MFCreateSourceReaderFromMediaSource(source, reader_attrs, &reader);
   SafeRelease(&reader_attrs);
   SafeRelease(&source);
+
+  if (stop_requested_.load()) {
+    SafeRelease(&reader);
+    signal_startup(-1, "Hand tracking startup was cancelled.");
+    MFShutdown();
+    if (need_co_uninit) CoUninitialize();
+    return;
+  }
 
   if (FAILED(hr) || reader == nullptr) {
     signal_startup(-1, "Failed to create MediaFoundation video reader.");
@@ -496,8 +572,18 @@ void MfCameraCapture::WorkerLoop(int camera_index) {
     return;
   }
 
+  set_stage("selecting resolution");
   TrySelectOptimalNativeResolution(reader);
 
+  if (stop_requested_.load()) {
+    SafeRelease(&reader);
+    signal_startup(-1, "Hand tracking startup was cancelled.");
+    MFShutdown();
+    if (need_co_uninit) CoUninitialize();
+    return;
+  }
+
+  set_stage("configuring video format");
   ActiveSubtype subtype = ActiveSubtype::kRgb32;
   int width = 0;
   int height = 0;
