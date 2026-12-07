@@ -92,6 +92,25 @@ void OnnxPoseHandTracker::Shutdown() {
   initialized_ = false;
 }
 
+bool OnnxPoseHandTracker::CreateCpuSession(const std::wstring& model_path,
+                                           OrtSession** session_out,
+                                           std::string* error_out) {
+  *session_out = nullptr;
+  OrtSessionOptions* cpu_opts = nullptr;
+  if (!CheckStatus(ort_, ort_->CreateSessionOptions(&cpu_opts), error_out)) {
+    return false;
+  }
+  IgnoreStatus(ort_,
+               ort_->SetSessionGraphOptimizationLevel(cpu_opts, ORT_ENABLE_ALL));
+  IgnoreStatus(ort_, ort_->SetIntraOpNumThreads(cpu_opts, 2));
+
+  const bool ok = CheckStatus(
+      ort_, ort_->CreateSession(env_, model_path.c_str(), cpu_opts, session_out),
+      error_out);
+  ort_->ReleaseSessionOptions(cpu_opts);
+  return ok && (*session_out != nullptr);
+}
+
 bool OnnxPoseHandTracker::CreateSessionWithDirectMlFallback(
     const std::wstring& model_path, OrtSession** session_out,
     bool* used_gpu_out, std::string* error_out) {
@@ -136,19 +155,45 @@ bool OnnxPoseHandTracker::CreateSessionWithDirectMlFallback(
   }
 
   // Attempt 2: Multi-threaded CPU fallback
-  OrtSessionOptions* cpu_opts = nullptr;
-  if (!CheckStatus(ort_, ort_->CreateSessionOptions(&cpu_opts), error_out)) {
+  return CreateCpuSession(model_path, session_out, error_out);
+}
+
+bool OnnxPoseHandTracker::FallbackPoseToCpu() {
+  if (!pose_gpu_ || ort_ == nullptr || env_ == nullptr ||
+      pose_model_path_.empty()) {
     return false;
   }
-  IgnoreStatus(ort_,
-               ort_->SetSessionGraphOptimizationLevel(cpu_opts, ORT_ENABLE_ALL));
-  IgnoreStatus(ort_, ort_->SetIntraOpNumThreads(cpu_opts, 2));
+  OrtSession* cpu_sess = nullptr;
+  if (!CreateCpuSession(pose_model_path_, &cpu_sess, nullptr) ||
+      cpu_sess == nullptr) {
+    return false;
+  }
+  if (pose_session_ != nullptr) {
+    ort_->ReleaseSession(pose_session_);
+  }
+  pose_session_ = cpu_sess;
+  pose_gpu_ = false;
+  using_gpu_ = pose_gpu_ || hand_gpu_;
+  return true;
+}
 
-  const bool ok = CheckStatus(
-      ort_, ort_->CreateSession(env_, model_path.c_str(), cpu_opts, session_out),
-      error_out);
-  ort_->ReleaseSessionOptions(cpu_opts);
-  return ok && (*session_out != nullptr);
+bool OnnxPoseHandTracker::FallbackHandToCpu() {
+  if (!hand_gpu_ || ort_ == nullptr || env_ == nullptr ||
+      hand_model_path_.empty()) {
+    return false;
+  }
+  OrtSession* cpu_sess = nullptr;
+  if (!CreateCpuSession(hand_model_path_, &cpu_sess, nullptr) ||
+      cpu_sess == nullptr) {
+    return false;
+  }
+  if (hand_session_ != nullptr) {
+    ort_->ReleaseSession(hand_session_);
+  }
+  hand_session_ = cpu_sess;
+  hand_gpu_ = false;
+  using_gpu_ = pose_gpu_ || hand_gpu_;
+  return true;
 }
 
 bool OnnxPoseHandTracker::Initialize(const std::wstring& pose_model_path,
@@ -183,19 +228,21 @@ bool OnnxPoseHandTracker::Initialize(const std::wstring& pose_model_path,
     return false;
   }
 
-  bool pose_gpu = false;
-  bool hand_gpu = false;
+  pose_model_path_ = pose_model_path;
+  hand_model_path_ = hand_model_path;
+  pose_gpu_ = false;
+  hand_gpu_ = false;
   if (!CreateSessionWithDirectMlFallback(pose_model_path, &pose_session_,
-                                         &pose_gpu, error_out)) {
+                                         &pose_gpu_, error_out)) {
     Shutdown();
     return false;
   }
   if (!CreateSessionWithDirectMlFallback(hand_model_path, &hand_session_,
-                                         &hand_gpu, error_out)) {
+                                         &hand_gpu_, error_out)) {
     Shutdown();
     return false;
   }
-  using_gpu_ = pose_gpu || hand_gpu;
+  using_gpu_ = pose_gpu_ || hand_gpu_;
 
   OrtAllocator* allocator = nullptr;
   if (!CheckStatus(ort_, ort_->GetAllocatorWithDefaultOptions(&allocator),
@@ -434,6 +481,17 @@ bool OnnxPoseHandTracker::RunPoseStage(const MirroredRgbFrame& frame,
   st = ort_->Run(pose_session_, nullptr, in_names,
                  (const OrtValue* const*)&input_tensor, 1, out_names, 1,
                  &out_tensor);
+  if ((st != nullptr || out_tensor == nullptr) && FallbackPoseToCpu()) {
+    if (st != nullptr) ort_->ReleaseStatus(st);
+    if (out_tensor != nullptr) {
+      ort_->ReleaseValue(out_tensor);
+      out_tensor = nullptr;
+    }
+    st = ort_->Run(pose_session_, nullptr, in_names,
+                   (const OrtValue* const*)&input_tensor, 1, out_names, 1,
+                   &out_tensor);
+    obs->using_gpu = using_gpu_;
+  }
   ort_->ReleaseValue(input_tensor);
 
   if (st != nullptr || out_tensor == nullptr) {
@@ -461,25 +519,26 @@ bool OnnxPoseHandTracker::RunPoseStage(const MirroredRgbFrame& frame,
                    true};
   };
 
-  const Point2f nose = decode_kp(0, 0.22f);
-  obs->l_shoulder = decode_kp(5, 0.20f);
-  obs->r_shoulder = decode_kp(6, 0.20f);
-  obs->l_elbow = decode_kp(7, 0.18f);
-  obs->r_elbow = decode_kp(8, 0.18f);
-  obs->l_wrist = decode_kp(9, 0.18f);
-  obs->r_wrist = decode_kp(10, 0.18f);
-  const Point2f l_hip = decode_kp(11, 0.20f);
-  const Point2f r_hip = decode_kp(12, 0.20f);
+  const Point2f nose = decode_kp(0, 0.20f);
+  obs->l_shoulder = decode_kp(5, 0.16f);
+  obs->r_shoulder = decode_kp(6, 0.16f);
+  obs->l_elbow = decode_kp(7, 0.14f);
+  obs->r_elbow = decode_kp(8, 0.14f);
+  obs->l_wrist = decode_kp(9, 0.14f);
+  obs->r_wrist = decode_kp(10, 0.14f);
+  const Point2f l_hip = decode_kp(11, 0.18f);
+  const Point2f r_hip = decode_kp(12, 0.18f);
 
   ort_->ReleaseValue(out_tensor);
 
-  obs->person_detected =
-      obs->l_shoulder.valid || obs->r_shoulder.valid || nose.valid;
+  obs->person_detected = obs->l_shoulder.valid || obs->r_shoulder.valid ||
+                         nose.valid || obs->l_wrist.valid ||
+                         obs->r_wrist.valid;
   if (!obs->person_detected) {
     return false;
   }
 
-  float sh_span = 0.16f;
+  float sh_span = 0.22f;
   float sh_mid_y = 0.42f;
   if (obs->l_shoulder.valid && obs->r_shoulder.valid) {
     sh_span = Dist2D(obs->l_shoulder, obs->r_shoulder);
@@ -495,7 +554,7 @@ bool OnnxPoseHandTracker::RunPoseStage(const MirroredRgbFrame& frame,
     const float hip_mid_y = 0.5f * (l_hip.y + r_hip.y);
     torso = std::max(torso, hip_mid_y - sh_mid_y);
   }
-  obs->torso_scale = std::clamp(torso, 0.08f, 0.65f);
+  obs->torso_scale = std::clamp(torso, 0.10f, 0.65f);
   return true;
 }
 
@@ -536,7 +595,7 @@ void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
   }
 
   const float crop_side =
-      std::clamp(obs->torso_scale * fh * 0.96f, 92.0f, fh * 0.72f);
+      std::clamp(obs->torso_scale * fh * 1.12f, 112.0f, fh * 0.85f);
 
   float cx = wx + up_x * (crop_side * 0.24f);
   float cy = wy + up_y * (crop_side * 0.24f);
@@ -607,6 +666,19 @@ void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
   st = ort_->Run(hand_session_, nullptr, in_names,
                  (const OrtValue* const*)&input_tensor, 1, out_names.data(),
                  out_names.size(), out_tensors.data());
+  if (st != nullptr && FallbackHandToCpu()) {
+    ort_->ReleaseStatus(st);
+    for (OrtValue*& v : out_tensors) {
+      if (v != nullptr) {
+        ort_->ReleaseValue(v);
+        v = nullptr;
+      }
+    }
+    st = ort_->Run(hand_session_, nullptr, in_names,
+                   (const OrtValue* const*)&input_tensor, 1, out_names.data(),
+                   out_names.size(), out_tensors.data());
+    obs->using_gpu = using_gpu_;
+  }
   ort_->ReleaseValue(input_tensor);
 
   if (st != nullptr) {
@@ -652,7 +724,7 @@ void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
     }
   }
 
-  if (screen_lm != nullptr && hand_conf >= 0.30f) {
+  if (screen_lm != nullptr && hand_conf >= 0.22f) {
     obs->has_hand_landmarks = true;
     for (int k = 0; k < 21; ++k) {
       const float lx = screen_lm[k * 3 + 0];
@@ -728,7 +800,9 @@ VisionObservation OnnxPoseHandTracker::ProcessFrame(
   // Upper-body gesture gate: only run Stage 2 Hand Landmarker when a wrist is
   // raised above lower-chest/elbow height (saves ~70% GPU/CPU while hands rest).
   const float gate_bottom_y =
-      std::min(0.92f, sh_mid_y + 0.90f * obs.torso_scale);
+      (obs.l_shoulder.valid || obs.r_shoulder.valid)
+          ? std::min(0.95f, sh_mid_y + 0.96f * obs.torso_scale)
+          : 0.96f;
   const bool l_raised = obs.l_wrist.valid && obs.l_wrist.y <= gate_bottom_y;
   const bool r_raised = obs.r_wrist.valid && obs.r_wrist.y <= gate_bottom_y;
 

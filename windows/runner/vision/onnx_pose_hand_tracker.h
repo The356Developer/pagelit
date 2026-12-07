@@ -54,10 +54,15 @@ class OnnxPoseHandTracker {
   VisionObservation ProcessFrame(const MirroredRgbFrame& frame);
 
  private:
+  bool CreateCpuSession(const std::wstring& model_path,
+                        OrtSession** session_out,
+                        std::string* error_out);
   bool CreateSessionWithDirectMlFallback(const std::wstring& model_path,
                                          OrtSession** session_out,
                                          bool* used_gpu_out,
                                          std::string* error_out);
+  bool FallbackPoseToCpu();
+  bool FallbackHandToCpu();
 
   bool RunPoseStage(const MirroredRgbFrame& frame, VisionObservation* obs);
   void RunHandRoiStage(const MirroredRgbFrame& frame,
@@ -87,6 +92,10 @@ class OnnxPoseHandTracker {
 
   bool initialized_ = false;
   bool using_gpu_ = false;
+  bool pose_gpu_ = false;
+  bool hand_gpu_ = false;
+  std::wstring pose_model_path_;
+  std::wstring hand_model_path_;
 
   // Temporal tracking state for smooth ROI lock & FPS estimation
   Point2f prev_hand_center_;
