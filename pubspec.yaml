@@ -136,4 +136,8 @@ flutter_launcher_icons:
   adaptive_icon_background: "#E5453B"
   adaptive_icon_foreground: "assets/logo/pagelit_foreground.png"
   adaptive_icon_foreground_inset: 0
+  windows:
+    generate: true
+    image_path: "assets/logo/pagelit_icon.png"
+    icon_size: 256
 
