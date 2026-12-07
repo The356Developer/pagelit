@@ -562,7 +562,8 @@ bool OnnxPoseHandTracker::RunPoseStage(const MirroredRgbFrame& frame,
 void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
                                           const Point2f& wrist,
                                           const Point2f& elbow,
-                                          VisionObservation* obs) {
+                                          VisionObservation* obs,
+                                          float min_hand_conf) {
   if (hand_session_ == nullptr || hand_output_names_.empty()) return;
 
   const float fw = static_cast<float>(frame.width);
@@ -596,10 +597,10 @@ void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
   }
 
   const float crop_side =
-      std::clamp(obs->torso_scale * fh * 1.12f, 112.0f, fh * 0.85f);
+      std::clamp(obs->torso_scale * fh * 1.48f, 140.0f, fh * 0.90f);
 
-  float cx = wx + up_x * (crop_side * 0.24f);
-  float cy = wy + up_y * (crop_side * 0.24f);
+  float cx = wx + up_x * (crop_side * 0.36f);
+  float cy = wy + up_y * (crop_side * 0.36f);
   if (recent_lock) {
     const float dist = std::hypot(cx - prev_hand_center_.x,
                                   cy - prev_hand_center_.y);
@@ -725,7 +726,7 @@ void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
     }
   }
 
-  if (screen_lm != nullptr && hand_conf >= 0.22f) {
+  if (screen_lm != nullptr && hand_conf >= min_hand_conf) {
     obs->has_hand_landmarks = true;
     for (int k = 0; k < 21; ++k) {
       const float lx = screen_lm[k * 3 + 0];
@@ -846,7 +847,7 @@ VisionObservation OnnxPoseHandTracker::ProcessFrame(
           std::clamp(prev_hand_center_.y / static_cast<float>(frame.height),
                      0.05f, 0.95f),
           true};
-      RunHandRoiStage(frame, prev_norm, Point2f{}, &obs);
+      RunHandRoiStage(frame, prev_norm, Point2f{}, &obs, 0.35f);
     }
     if (!obs.has_hand_landmarks) {
       probe_side_toggle_ = !probe_side_toggle_;
@@ -861,7 +862,8 @@ VisionObservation OnnxPoseHandTracker::ProcessFrame(
                                 ? std::clamp(center_x + span * 1.35f, 0.12f, 0.88f)
                                 : std::clamp(center_x - span * 1.35f, 0.12f, 0.88f);
       const float probe_y = std::clamp(sh_mid_y - 0.10f, 0.18f, 0.78f);
-      RunHandRoiStage(frame, Point2f{probe_x, probe_y, true}, Point2f{}, &obs);
+      RunHandRoiStage(frame, Point2f{probe_x, probe_y, true}, Point2f{}, &obs,
+                      0.55f);
     }
     if (!obs.has_hand_landmarks) {
       obs.palm = saved_palm;

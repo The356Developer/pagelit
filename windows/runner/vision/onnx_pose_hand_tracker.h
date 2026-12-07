@@ -68,7 +68,8 @@ class OnnxPoseHandTracker {
   void RunHandRoiStage(const MirroredRgbFrame& frame,
                        const Point2f& wrist,
                        const Point2f& elbow,
-                       VisionObservation* obs);
+                       VisionObservation* obs,
+                       float min_hand_conf = 0.25f);
 
   const OrtApi* ort_ = nullptr;
   OrtEnv* env_ = nullptr;
