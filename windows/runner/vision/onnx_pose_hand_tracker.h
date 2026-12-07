@@ -102,6 +102,7 @@ class OnnxPoseHandTracker {
   Point2f prev_up_dir_;
   int64_t prev_hand_ts_ms_ = 0;
   int active_side_ = 0;  // 0 = none, 1 = left, 2 = right
+  bool probe_side_toggle_ = false;
   int64_t prev_frame_ts_ms_ = 0;
   double smoothed_fps_ = 30.0;
 

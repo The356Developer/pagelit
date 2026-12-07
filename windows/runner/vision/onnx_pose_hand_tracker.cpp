@@ -825,8 +825,47 @@ VisionObservation OnnxPoseHandTracker::ProcessFrame(
 
   if (chosen_side == 1) {
     RunHandRoiStage(frame, obs.l_wrist, obs.l_elbow, &obs);
+    if (!obs.has_hand_landmarks && r_raised) {
+      RunHandRoiStage(frame, obs.r_wrist, obs.r_elbow, &obs);
+    }
   } else if (chosen_side == 2) {
     RunHandRoiStage(frame, obs.r_wrist, obs.r_elbow, &obs);
+    if (!obs.has_hand_landmarks && l_raised) {
+      RunHandRoiStage(frame, obs.l_wrist, obs.l_elbow, &obs);
+    }
+  }
+
+  // Desk-range (0.3m-1.0m) fallback: when MoveNet sees the person's upper body
+  // but misses a close-up raised wrist, probe beside the shoulders/previous lock.
+  if (!obs.has_hand_landmarks) {
+    const Point2f saved_palm = obs.palm;
+    if (prev_hand_center_.valid && (frame.timestamp_ms - prev_hand_ts_ms_ < 400)) {
+      const Point2f prev_norm{
+          std::clamp(prev_hand_center_.x / static_cast<float>(frame.width),
+                     0.05f, 0.95f),
+          std::clamp(prev_hand_center_.y / static_cast<float>(frame.height),
+                     0.05f, 0.95f),
+          true};
+      RunHandRoiStage(frame, prev_norm, Point2f{}, &obs);
+    }
+    if (!obs.has_hand_landmarks) {
+      probe_side_toggle_ = !probe_side_toggle_;
+      const float span = (obs.l_shoulder.valid && obs.r_shoulder.valid)
+                             ? std::max(0.14f, Dist2D(obs.l_shoulder, obs.r_shoulder))
+                             : std::max(0.16f, obs.torso_scale * 0.6f);
+      const float center_x = (obs.l_shoulder.valid && obs.r_shoulder.valid)
+                                 ? 0.5f * (obs.l_shoulder.x + obs.r_shoulder.x)
+                                 : (obs.l_shoulder.valid ? obs.l_shoulder.x - span * 0.4f
+                                                         : (obs.r_shoulder.valid ? obs.r_shoulder.x + span * 0.4f : 0.5f));
+      const float probe_x = probe_side_toggle_
+                                ? std::clamp(center_x + span * 1.35f, 0.12f, 0.88f)
+                                : std::clamp(center_x - span * 1.35f, 0.12f, 0.88f);
+      const float probe_y = std::clamp(sh_mid_y - 0.10f, 0.18f, 0.78f);
+      RunHandRoiStage(frame, Point2f{probe_x, probe_y, true}, Point2f{}, &obs);
+    }
+    if (!obs.has_hand_landmarks) {
+      obs.palm = saved_palm;
+    }
   }
 
   return obs;
