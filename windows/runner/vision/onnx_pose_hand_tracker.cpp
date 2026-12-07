@@ -238,8 +238,7 @@ bool OnnxPoseHandTracker::Initialize(const std::wstring& pose_model_path,
     Shutdown();
     return false;
   }
-  if (!CreateSessionWithDirectMlFallback(hand_model_path, &hand_session_,
-                                         &hand_gpu_, error_out)) {
+  if (!CreateCpuSession(hand_model_path, &hand_session_, error_out)) {
     Shutdown();
     return false;
   }
@@ -583,32 +582,12 @@ void OnnxPoseHandTracker::RunHandRoiStage(const MirroredRgbFrame& frame,
     }
   }
 
-  // Smooth orientation slightly if we had a recent high-confidence hand lock
-  const bool recent_lock =
-      prev_hand_center_.valid && (frame.timestamp_ms - prev_hand_ts_ms_ < 160);
-  if (recent_lock && prev_up_dir_.valid) {
-    const float bx = up_x * 0.65f + prev_up_dir_.x * 0.35f;
-    const float by = up_y * 0.65f + prev_up_dir_.y * 0.35f;
-    const float blen = std::sqrt(bx * bx + by * by);
-    if (blen > 1e-3f) {
-      up_x = bx / blen;
-      up_y = by / blen;
-    }
-  }
-
+  // Keep ROI anchored to the MoveNet wrist/forearm so feedback never drifts
   const float crop_side =
       std::clamp(obs->torso_scale * fh * 1.48f, 140.0f, fh * 0.90f);
 
-  float cx = wx + up_x * (crop_side * 0.36f);
-  float cy = wy + up_y * (crop_side * 0.36f);
-  if (recent_lock) {
-    const float dist = std::hypot(cx - prev_hand_center_.x,
-                                  cy - prev_hand_center_.y);
-    if (dist < crop_side * 0.45f) {
-      cx = cx * 0.60f + prev_hand_center_.x * 0.40f;
-      cy = cy * 0.60f + prev_hand_center_.y * 0.40f;
-    }
-  }
+  const float cx = wx + up_x * (crop_side * 0.36f);
+  const float cy = wy + up_y * (crop_side * 0.36f);
 
   // Orthonormal ROI basis: u_up = (up_x, up_y), u_right = (-up_y, up_x)
   const float right_x = -up_y;
