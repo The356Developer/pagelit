@@ -232,8 +232,9 @@ bool OnnxPoseHandTracker::Initialize(const std::wstring& pose_model_path,
   hand_model_path_ = hand_model_path;
   pose_gpu_ = false;
   hand_gpu_ = false;
-  if (!CreateSessionWithDirectMlFallback(pose_model_path, &pose_session_,
-                                         &pose_gpu_, error_out)) {
+  // MoveNet Lightning uses int32 input & ops that can silently return zeros on
+  // DirectML; run the lightweight 192x192 pose model on multi-threaded CPU.
+  if (!CreateCpuSession(pose_model_path, &pose_session_, error_out)) {
     Shutdown();
     return false;
   }
@@ -524,8 +525,8 @@ bool OnnxPoseHandTracker::RunPoseStage(const MirroredRgbFrame& frame,
   obs->r_shoulder = decode_kp(6, 0.16f);
   obs->l_elbow = decode_kp(7, 0.14f);
   obs->r_elbow = decode_kp(8, 0.14f);
-  obs->l_wrist = decode_kp(9, 0.14f);
-  obs->r_wrist = decode_kp(10, 0.14f);
+  obs->l_wrist = decode_kp(9, 0.12f);
+  obs->r_wrist = decode_kp(10, 0.12f);
   const Point2f l_hip = decode_kp(11, 0.18f);
   const Point2f r_hip = decode_kp(12, 0.18f);
 
